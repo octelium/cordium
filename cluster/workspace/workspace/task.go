@@ -395,18 +395,18 @@ func (t *task) run(parentCtx context.Context) error {
 	}()
 
 	t.cmd = exec.CommandContext(cmdCtx, t.shellPath, "-c", t.command)
+	t.cmd.Stdout = &taskOutputWriter{
+		task: t,
+		mode: cordiumv1.ListenLogResponse_MODE_STDOUT,
+	}
+	t.cmd.Stderr = &taskOutputWriter{
+		task: t,
+		mode: cordiumv1.ListenLogResponse_MODE_STDERR,
+	}
+	t.cmd.WaitDelay = 5 * time.Second
 
 	t.stdinPipe, err = t.cmd.StdinPipe()
 	if err != nil {
-		return err
-	}
-
-	if err := t.startStdoutLoop(); err != nil {
-		_ = t.close()
-		return err
-	}
-	if err := t.startStderrLoop(); err != nil {
-		_ = t.close()
 		return err
 	}
 
@@ -486,6 +486,10 @@ func (t *task) shouldAbortOnFailure() bool {
 
 func (t *task) wait() error {
 	err := t.cmd.Wait()
+	if errors.Is(err, exec.ErrWaitDelay) {
+		zap.L().Debug("Task output was still open after the task exited", zap.String("name", t.name))
+		err = nil
+	}
 
 	exitCode := t.exitCodeFromError(err)
 
@@ -695,71 +699,20 @@ func shellQuote(in string) string {
 	return "'" + strings.ReplaceAll(in, "'", "'\"'\"'") + "'"
 }
 
-func (t *task) startStdoutLoop() error {
-	if t.cmd == nil {
-		return errors.Errorf("Could not start stdout loop. Nil cmd")
-	}
-
-	stdoutPipe, err := t.cmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
-
-	go t.readOutputLoop(stdoutPipe, cordiumv1.ListenLogResponse_MODE_STDOUT)
-
-	return nil
+type taskOutputWriter struct {
+	task *task
+	mode cordiumv1.ListenLogResponse_Mode
 }
 
-func (t *task) startStderrLoop() error {
-	if t.cmd == nil {
-		return errors.Errorf("Could not start stderr loop. Nil cmd")
+func (w *taskOutputWriter) Write(p []byte) (int, error) {
+	data := cloneBytes(p)
+	if w.mode == cordiumv1.ListenLogResponse_MODE_STDOUT {
+		w.task.publishStdout(data)
+	} else {
+		w.task.publishStderr(data)
 	}
 
-	stderrPipe, err := t.cmd.StderrPipe()
-	if err != nil {
-		return err
-	}
-
-	go t.readOutputLoop(stderrPipe, cordiumv1.ListenLogResponse_MODE_STDERR)
-
-	return nil
-}
-
-func (t *task) readOutputLoop(r io.Reader, mode cordiumv1.ListenLogResponse_Mode) {
-	zap.L().Debug("Starting task output loop",
-		zap.String("name", t.name),
-		zap.String("uid", t.tUID),
-		zap.String("mode", mode.String()))
-
-	buf := make([]byte, 32*1024)
-
-	for {
-		n, err := r.Read(buf)
-		if n > 0 {
-			data := cloneBytes(buf[:n])
-			if mode == cordiumv1.ListenLogResponse_MODE_STDOUT {
-				t.publishStdout(data)
-			} else {
-				t.publishStderr(data)
-			}
-		}
-
-		if err != nil {
-			if !errors.Is(err, io.EOF) {
-				zap.L().Warn("Task output loop ended with error",
-					zap.String("name", t.name),
-					zap.String("uid", t.tUID),
-					zap.String("mode", mode.String()),
-					zap.Error(err))
-			}
-			break
-		}
-	}
-
-	zap.L().Debug("Task output loop ended",
-		zap.String("name", t.name),
-		zap.String("uid", t.tUID),
-		zap.String("mode", mode.String()))
+	return len(p), nil
 }
 
 func (t *task) publishStdout(data []byte) {

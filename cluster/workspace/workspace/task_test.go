@@ -17,9 +17,13 @@
 package workspace
 
 import (
+	"os"
 	"os/user"
 	"strconv"
+	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"context"
 
@@ -142,4 +146,167 @@ command-that-does-not-exist`,
 
 	}
 
+}
+
+func newTestTaskManager() *taskManager {
+	return &taskManager{
+		shellPath:      "/bin/sh",
+		userInfo:       &userInfo{},
+		eventPublisher: newEventPublisher(),
+		srv: &Server{
+			env: os.Environ(),
+		},
+		runningTasks: make(map[string]*task),
+	}
+}
+
+func TestTaskOutputBeforeExit(t *testing.T) {
+	tm := newTestTaskManager()
+	tm.eventPublisher.sendTimeout = time.Hour
+
+	sub := tm.eventPublisher.subscribe()
+	defer tm.eventPublisher.unsubscribe(sub.id)
+	fillTestSubscription(tm.eventPublisher, sub)
+
+	tsk, err := tm.newTask(&cordiumv1.Workspace_Spec_Runtime_Task{
+		Name: "output",
+		Run: `printf begin
+sleep 0.2
+head -c 50000 /dev/zero | tr '\0' o
+head -c 50000 /dev/zero | tr '\0' e >&2
+printf end
+exit 3`,
+		Type:      cordiumv1.Workspace_Spec_Runtime_Task_POST_START,
+		OnFailure: cordiumv1.Workspace_Spec_Runtime_Task_ON_FAILURE_ABORT,
+	})
+	assert.Nil(t, err)
+
+	listenCh, unsub := tsk.listenBroker.Subscribe()
+	defer unsub()
+
+	var execResps []*cordiumv1.ExecResponse
+	listenDoneCh := make(chan struct{})
+	go func() {
+		defer close(listenDoneCh)
+		for resp := range listenCh {
+			execResps = append(execResps, resp)
+		}
+	}()
+
+	runErrCh := make(chan error, 1)
+	go func() {
+		runErrCh <- tsk.run(context.Background())
+	}()
+
+	time.Sleep(time.Second)
+
+	for i := 0; i < cap(sub.resp); i++ {
+		<-sub.resp
+	}
+
+	var stdout, stderr []byte
+	var failure *cordiumv1.Workspace_Status_Failure
+	for failure == nil {
+		select {
+		case event := <-sub.resp:
+			switch {
+			case event.GetFailure() != nil:
+				failure = event.GetFailure()
+			case event.GetListenLogResponse().Mode == cordiumv1.ListenLogResponse_MODE_STDOUT:
+				stdout = append(stdout, event.GetListenLogResponse().Data...)
+			default:
+				stderr = append(stderr, event.GetListenLogResponse().Data...)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("Could not receive the task failure")
+		}
+	}
+
+	expectedStdout := "begin" + strings.Repeat("o", 50000) + "end"
+	expectedStderr := strings.Repeat("e", 50000)
+
+	assert.Equal(t, len(expectedStdout), len(stdout))
+	assert.True(t, string(stdout) == expectedStdout)
+	assert.Equal(t, len(expectedStderr), len(stderr))
+	assert.True(t, string(stderr) == expectedStderr)
+
+	assert.Equal(t, "output", failure.GetTask().Name)
+	assert.Equal(t, int32(3), failure.GetTask().ExitCode)
+
+	select {
+	case err := <-runErrCh:
+		assert.NotNil(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("The task run did not return")
+	}
+
+	select {
+	case <-listenDoneCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("The task broker was not closed")
+	}
+
+	assert.True(t, len(execResps) > 0)
+	stdout, stderr = nil, nil
+	for i, resp := range execResps {
+		switch resp.Type.(type) {
+		case *cordiumv1.ExecResponse_Stdout_:
+			stdout = append(stdout, resp.GetStdout().Data...)
+		case *cordiumv1.ExecResponse_Stderr_:
+			stderr = append(stderr, resp.GetStderr().Data...)
+		case *cordiumv1.ExecResponse_Exit_:
+			assert.Equal(t, len(execResps)-1, i)
+			assert.Equal(t, int32(3), resp.GetExit().Code)
+		}
+	}
+
+	assert.NotNil(t, execResps[len(execResps)-1].GetExit())
+	assert.Equal(t, len(expectedStdout), len(stdout))
+	assert.True(t, string(stdout) == expectedStdout)
+	assert.Equal(t, len(expectedStderr), len(stderr))
+	assert.True(t, string(stderr) == expectedStderr)
+}
+
+func TestTaskOrphanedOutput(t *testing.T) {
+	tm := newTestTaskManager()
+
+	sub := tm.eventPublisher.subscribe()
+	defer tm.eventPublisher.unsubscribe(sub.id)
+
+	tsk, err := tm.newTask(&cordiumv1.Workspace_Spec_Runtime_Task{
+		Name:      "orphan",
+		Run:       "sleep 60 & printf $!",
+		Type:      cordiumv1.Workspace_Spec_Runtime_Task_POST_START,
+		OnFailure: cordiumv1.Workspace_Spec_Runtime_Task_ON_FAILURE_ABORT,
+	})
+	assert.Nil(t, err)
+
+	listenCh, unsub := tsk.listenBroker.Subscribe()
+	defer unsub()
+
+	startedAt := time.Now()
+	err = tsk.run(context.Background())
+	assert.Nil(t, err)
+	assert.True(t, time.Since(startedAt) < 30*time.Second)
+
+	var pid int
+	select {
+	case event := <-sub.resp:
+		pid, err = strconv.Atoi(string(event.GetListenLogResponse().Data))
+		assert.Nil(t, err)
+	default:
+		t.Fatal("Could not receive the task output")
+	}
+
+	if pid > 0 {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+	}
+
+	var lastResp *cordiumv1.ExecResponse
+	for resp := range listenCh {
+		lastResp = resp
+	}
+
+	assert.NotNil(t, lastResp.GetExit())
+	assert.Equal(t, int32(0), lastResp.GetExit().Code)
 }
