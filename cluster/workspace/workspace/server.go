@@ -158,12 +158,10 @@ func Run(ctx context.Context) error {
 
 func NewServer(ctx context.Context) (*Server, error) {
 	server := &Server{
-		state: cordiumv1.Workspace_Status_STARTING_RUNTIME,
-		eventPublisher: &eventPublisher{
-			subMap: make(map[string]*eventSubscription),
-		},
-		env:     os.Environ(),
-		repoDir: "/workspace/repo",
+		state:          cordiumv1.Workspace_Status_STARTING_RUNTIME,
+		eventPublisher: newEventPublisher(),
+		env:            os.Environ(),
+		repoDir:        "/workspace/repo",
 		gitStore: gitStore{
 			entryMap: make(map[string]*gitStoreEntry),
 		},

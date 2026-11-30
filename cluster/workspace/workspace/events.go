@@ -18,6 +18,8 @@ package workspace
 
 import (
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/octelium/octelium/apis/cluster/ccordiumv1"
 	"github.com/octelium/octelium/cluster/common/vutils"
@@ -25,14 +27,23 @@ import (
 )
 
 type eventPublisher struct {
-	mu     sync.RWMutex
-	subMap map[string]*eventSubscription
+	mu          sync.RWMutex
+	subMap      map[string]*eventSubscription
+	sendTimeout time.Duration
+}
+
+func newEventPublisher() *eventPublisher {
+	return &eventPublisher{
+		subMap:      make(map[string]*eventSubscription),
+		sendTimeout: 5 * time.Second,
+	}
 }
 
 func (p *eventPublisher) subscribe() *eventSubscription {
 	ret := &eventSubscription{
-		id:   vutils.UUIDv4(),
-		resp: make(chan *ccordiumv1.ListenEventResponse, 1000),
+		id:     vutils.UUIDv4(),
+		resp:   make(chan *ccordiumv1.ListenEventResponse, 1000),
+		doneCh: make(chan struct{}),
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -42,21 +53,80 @@ func (p *eventPublisher) subscribe() *eventSubscription {
 
 func (p *eventPublisher) unsubscribe(id string) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	sub, ok := p.subMap[id]
 	delete(p.subMap, id)
+	p.mu.Unlock()
+
+	if !ok {
+		return
+	}
+
+	close(sub.doneCh)
+
+	if droppedN := sub.droppedN.Load(); droppedN > 0 {
+		zap.L().Warn("Event subscriber unsubscribed with dropped events",
+			zap.String("subID", sub.id), zap.Uint64("droppedEvents", droppedN))
+	}
 }
 
 func (p *eventPublisher) publish(event *ccordiumv1.ListenEventResponse) {
 	p.mu.RLock()
-	defer p.mu.RUnlock()
+	subs := make([]*eventSubscription, 0, len(p.subMap))
 	for _, itm := range p.subMap {
-		itm.resp <- event
+		subs = append(subs, itm)
+	}
+	p.mu.RUnlock()
+
+	for _, itm := range subs {
+		itm.send(event, p.sendTimeout)
 	}
 }
 
 type eventSubscription struct {
-	id   string
-	resp chan *ccordiumv1.ListenEventResponse
+	id     string
+	resp   chan *ccordiumv1.ListenEventResponse
+	doneCh chan struct{}
+
+	isLagging atomic.Bool
+	droppedN  atomic.Uint64
+}
+
+func (s *eventSubscription) send(event *ccordiumv1.ListenEventResponse, timeout time.Duration) {
+	select {
+	case s.resp <- event:
+		s.setCaughtUp()
+		return
+	case <-s.doneCh:
+		return
+	default:
+	}
+
+	if s.isLagging.Load() && event.GetFailure() == nil {
+		s.droppedN.Add(1)
+		return
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case s.resp <- event:
+		s.setCaughtUp()
+	case <-s.doneCh:
+	case <-timer.C:
+		s.droppedN.Add(1)
+		if !s.isLagging.Swap(true) {
+			zap.L().Warn("Event subscriber is not draining its events. Dropping events until it catches up",
+				zap.String("subID", s.id))
+		}
+	}
+}
+
+func (s *eventSubscription) setCaughtUp() {
+	if s.isLagging.CompareAndSwap(true, false) {
+		zap.L().Info("Event subscriber caught up",
+			zap.String("subID", s.id), zap.Uint64("droppedEvents", s.droppedN.Swap(0)))
+	}
 }
 
 func (s *Server) ListenEvent(req *ccordiumv1.ListenEventRequest, srv ccordiumv1.WorkspaceService_ListenEventServer) error {
@@ -82,6 +152,7 @@ func (s *Server) ListenEvent(req *ccordiumv1.ListenEventRequest, srv ccordiumv1.
 			if err := srv.Send(msg); err != nil {
 				zap.L().Error("Could not send ListenEventResp",
 					zap.Error(err))
+				return err
 			}
 		}
 	}
