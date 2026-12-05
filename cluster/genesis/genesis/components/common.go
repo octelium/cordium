@@ -78,6 +78,12 @@ func getComponentLabels(arg string) map[string]string {
 	}
 }
 
+func getComponentPodLabels(arg string) map[string]string {
+	ret := getComponentLabels(arg)
+	ret["octelium.com/component-namespace"] = components.ComponentNamespaceCordium
+	return ret
+}
+
 func getAnnotations() map[string]string {
 	return map[string]string{
 		"octelium.com/install-uid": utilrand.GetRandomStringLowercase(8),

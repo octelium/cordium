@@ -23,7 +23,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/octelium/octelium/apis/main/cordiumv1"
+	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/apis/main/metav1"
+	"github.com/octelium/octelium/apis/rsc/rcordiumv1"
+	"github.com/octelium/octelium/apis/rsc/rcorev1"
+	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/apis/rsc/rpubsubv1"
+	"github.com/octelium/octelium/pkg/utils/ldflags"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -119,4 +126,84 @@ func (s *pubSubServer) Subscribe(req *rpubsubv1.SubscribeRequest, stream grpc.Se
 func (s *pubSubServer) Acknowledge(ctx context.Context, req *rpubsubv1.AcknowledgeRequest) (*rpubsubv1.AcknowledgeResponse, error) {
 	s.requests <- req
 	return &rpubsubv1.AcknowledgeResponse{Count: uint32(len(req.Ids))}, nil
+}
+
+func TestCoreCUsesCoreRscServer(t *testing.T) {
+
+	t.Setenv("OCTELIUM_ENABLE_SPIFFE_CSI", "false")
+	t.Setenv("SPIFFE_ENDPOINT_SOCKET", "")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	coreAddr := startTstRscServer(t, "core")
+	cordiumAddr := startTstRscServer(t, "cordium")
+
+	client, err := NewClient(ctx, &Opts{Addr: cordiumAddr, CoreAddr: coreAddr})
+	require.Nil(t, err)
+
+	cc, err := client.CoreC().GetClusterConfig(ctx, &rmetav1.GetOptions{Name: "default"})
+	require.Nil(t, err)
+	assert.Equal(t, "core", cc.Metadata.Uid)
+
+	cc, err = client.CoreV1Utils().GetClusterConfig(ctx)
+	require.Nil(t, err)
+	assert.Equal(t, "core", cc.Metadata.Uid)
+
+	cordiumCC, err := client.CordiumC().GetClusterConfig(ctx, &rmetav1.GetOptions{Name: "default"})
+	require.Nil(t, err)
+	assert.Equal(t, "cordium", cordiumCC.Metadata.Uid)
+
+	cordiumCC, err = client.CordiumV1Utils().GetClusterConfig(ctx)
+	require.Nil(t, err)
+	assert.Equal(t, "cordium", cordiumCC.Metadata.Uid)
+}
+
+func TestGetCoreAddr(t *testing.T) {
+	previous := ldflags.TestMode
+	t.Cleanup(func() { ldflags.TestMode = previous })
+	t.Setenv("OCTELIUM_TEST_RSCSERVER_PORT", "12345")
+
+	ldflags.TestMode = "false"
+	assert.Equal(t, "octelium-rscserver.octelium.svc:8080", getCoreAddr(&Opts{}))
+	assert.Equal(t, "octelium-rscserver.octelium.svc:8080", getCoreAddr(&Opts{Addr: "cordium:8080"}))
+	assert.Equal(t, "core:8080", getCoreAddr(&Opts{CoreAddr: "core:8080"}))
+
+	ldflags.TestMode = "true"
+	assert.Equal(t, "localhost:12345", getCoreAddr(&Opts{}))
+	assert.Equal(t, "core:8080", getCoreAddr(&Opts{CoreAddr: "core:8080"}))
+}
+
+func startTstRscServer(t *testing.T, uid string) string {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.Nil(t, err)
+	t.Cleanup(func() {
+		lis.Close()
+	})
+
+	grpcSrv := grpc.NewServer()
+	rcorev1.RegisterResourceServiceServer(grpcSrv, &coreServer{uid: uid})
+	rcordiumv1.RegisterResourceServiceServer(grpcSrv, &cordiumServer{uid: uid})
+	t.Cleanup(grpcSrv.Stop)
+	go grpcSrv.Serve(lis)
+
+	return lis.Addr().String()
+}
+
+type coreServer struct {
+	rcorev1.UnimplementedResourceServiceServer
+	uid string
+}
+
+func (s *coreServer) GetClusterConfig(ctx context.Context, req *rmetav1.GetOptions) (*corev1.ClusterConfig, error) {
+	return &corev1.ClusterConfig{Metadata: &metav1.Metadata{Name: req.Name, Uid: s.uid}}, nil
+}
+
+type cordiumServer struct {
+	rcordiumv1.UnimplementedResourceServiceServer
+	uid string
+}
+
+func (s *cordiumServer) GetClusterConfig(ctx context.Context, req *rmetav1.GetOptions) (*cordiumv1.ClusterConfig, error) {
+	return &cordiumv1.ClusterConfig{Metadata: &metav1.Metadata{Name: req.Name, Uid: s.uid}}, nil
 }
