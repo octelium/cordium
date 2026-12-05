@@ -4,7 +4,7 @@ go 1.27.4
 
 require (
 	github.com/octelium/octelium/apis v0.0.0-00010101000000-000000000000
-	github.com/octelium/octelium/pkg v0.0.0-20261204142853-329eb369c489
+	github.com/octelium/octelium/pkg v0.0.0-20261205054735-98c8545e51a1
 	github.com/pkg/errors v0.9.1
 	google.golang.org/protobuf v1.36.12
 )
