@@ -110,3 +110,84 @@ func TestK8s(t *testing.T) {
 	err = ctl.doOnDeleteK8s(ctx, ws)
 	assert.Nil(t, err)
 }
+
+func TestGetStorageClassName(t *testing.T) {
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tst, err := otests.Initialize(nil)
+	assert.Nil(t, err, "%+v", err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	fakeC := tst.C
+
+	regionRef := &metav1.ObjectReference{
+		Name: utilrand.GetRandomStringCanonical(8),
+		Uid:  vutils.UUIDv4(),
+	}
+
+	jwkCtl, err := jwkctl.NewJWKController(ctx, fakeC.OcteliumC, nil)
+	assert.Nil(t, err, "%+v", err)
+
+	ctl, err := NewController(ctx, ctx, fakeC.OcteliumC, fakeC.K8sC, jwkCtl, regionRef)
+	assert.Nil(t, err, "%+v", err)
+
+	cc, err := fakeC.OcteliumC.CordiumV1Utils().GetClusterConfig(ctx)
+	assert.Nil(t, err, "%+v", err)
+
+	cc.Spec.Workspace = &cordiumv1.ClusterConfig_Spec_Workspace{
+		Storage: &cordiumv1.ClusterConfig_Spec_Workspace_Storage{
+			StorageClass: &cordiumv1.ClusterConfig_Spec_Workspace_Storage_StorageClass{
+				Rules: []*cordiumv1.ClusterConfig_Spec_Workspace_Storage_StorageClass_Rule{
+					{
+						StorageClass: "ephemeral",
+						Condition: &cordiumv1.Condition{
+							Type: &cordiumv1.Condition_Match{
+								Match: `ctx.workspace.spec.isEphemeral`,
+							},
+						},
+					},
+					{
+						StorageClass: "build",
+						Condition: &cordiumv1.Condition{
+							Type: &cordiumv1.Condition_Match{
+								Match: `ctx.workspace.metadata.name.startsWith("build-")`,
+							},
+						},
+					},
+					{
+						StorageClass: "standard",
+						Condition: &cordiumv1.Condition{
+							Type: &cordiumv1.Condition_MatchAny{
+								MatchAny: true,
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	_, err = fakeC.OcteliumC.CordiumC().UpdateClusterConfig(ctx, cc)
+	assert.Nil(t, err, "%+v", err)
+
+	newWorkspace := func(name string, isEphemeral bool) *cordiumv1.Workspace {
+		return &cordiumv1.Workspace{
+			Metadata: &metav1.Metadata{
+				Name: name,
+			},
+			Spec: &cordiumv1.Workspace_Spec{
+				IsEphemeral: isEphemeral,
+			},
+			Status: &cordiumv1.Workspace_Status{},
+		}
+	}
+
+	assert.Equal(t, "ephemeral", ctl.getStorageClassName(ctx,
+		newWorkspace(fmt.Sprintf("ws-%s", utilrand.GetRandomStringCanonical(6)), true)))
+	assert.Equal(t, "build", ctl.getStorageClassName(ctx,
+		newWorkspace(fmt.Sprintf("build-%s", utilrand.GetRandomStringCanonical(6)), false)))
+	assert.Equal(t, "standard", ctl.getStorageClassName(ctx,
+		newWorkspace(fmt.Sprintf("ws-%s", utilrand.GetRandomStringCanonical(6)), false)))
+}

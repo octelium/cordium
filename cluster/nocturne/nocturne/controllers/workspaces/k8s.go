@@ -741,13 +741,15 @@ func (c *Controller) getStorageClassName(ctx context.Context, ws *cordiumv1.Work
 		cc.Spec.Workspace.Storage.StorageClass != nil &&
 		len(cc.Spec.Workspace.Storage.StorageClass.Rules) > 0 {
 
+		reqCtxMap := map[string]any{
+			"ctx": map[string]any{
+				"workspace": pbutils.MustConvertToMap(ws),
+			},
+		}
+
 		for _, rule := range cc.Spec.Workspace.Storage.StorageClass.Rules {
 			if rule.StorageClass == "" {
 				continue
-			}
-
-			inputMap := map[string]any{
-				"workspace": pbutils.MustConvertToMap(ws),
 			}
 
 			cond, err := ovutils.ToCoreCondition(rule.Condition)
@@ -755,7 +757,7 @@ func (c *Controller) getStorageClassName(ctx context.Context, ws *cordiumv1.Work
 				continue
 			}
 
-			match, err := c.celEngine.EvalCondition(ctx, cond, inputMap)
+			match, err := c.celEngine.EvalCondition(ctx, cond, reqCtxMap)
 			if err != nil {
 				continue
 			}
