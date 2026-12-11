@@ -3,12 +3,11 @@ RUN mkdir /build
 ADD . /build/
 WORKDIR /build
 RUN make build-genesis
-FROM alpine
-RUN apk --no-cache add ca-certificates bash curl openssl
-RUN curl https://raw.githubusercontent.com/helm/helm/master/scripts/get-helm-3 | bash
-# RUN apk del bash curl openssl
-RUN adduser -S -D -h /app octelium
-# RUN chown octelium /app
-USER octelium
+FROM alpine:3.25 AS certs
+RUN apk --no-cache add ca-certificates
+
+FROM gcr.io/distroless/static-debian13
+COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+USER 100:65533
 COPY --from=builder /build/bin/cordium-genesis /app/
 ENTRYPOINT ["/app/cordium-genesis"]
