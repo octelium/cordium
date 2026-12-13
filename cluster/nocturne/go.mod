@@ -1,6 +1,6 @@
 module github.com/octelium/cordium/cluster/nocturne
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/kubernetes-csi/external-snapshotter/client/v8 v8.7.0

@@ -1,6 +1,6 @@
 module github.com/octelium/cordium/cordium-go
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/octelium/octelium/apis v0.53.0

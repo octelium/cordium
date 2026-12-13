@@ -1,6 +1,6 @@
 module github.com/octelium/cordium/cluster/rscserver
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/octelium/cordium/cluster/common v0.0.0-00010101000000-000000000000
