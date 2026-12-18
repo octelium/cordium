@@ -63,7 +63,7 @@ build-mockapiserver:
 build-rscserver:
 	CGO_ENABLED=0 GOOS=linux go build $(LDFLAGS) -o bin/cordium-rscserver github.com/octelium/cordium/cluster/rscserver
 build-vigil:
-	CGO_ENABLED=0 GOOS=linux go build $(LDFLAGS) -o bin/cordium-vigil github.com/octelium/cordium/cluster/vigil
+	CGO_ENABLED=1 GOOS=linux go build $(LDFLAGS) -o bin/cordium-vigil github.com/octelium/cordium/cluster/vigil
 build-e2e:
 	CGO_ENABLED=0 GOOS=linux go build $(LDFLAGS) -o bin/cordium-e2e github.com/octelium/cordium/cluster/e2e
 

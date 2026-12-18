@@ -7,7 +7,7 @@ RUN make build-vigil
 FROM alpine:3.25 AS certs
 RUN apk --no-cache add ca-certificates
 
-FROM gcr.io/distroless/static-debian13
+FROM gcr.io/distroless/cc-debian13
 COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 USER 3454:65533
 COPY --from=builder /build/bin/cordium-vigil /app/
