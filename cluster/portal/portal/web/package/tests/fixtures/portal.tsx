@@ -38,6 +38,7 @@ declare global {
       calls: { method: string; input: unknown }[];
       failServices: boolean;
       failRemove: boolean;
+      authenticate: string;
       failTerminals: boolean;
       serviceTotal: number | null;
       missingTerminalIDs: string[];
@@ -87,6 +88,7 @@ window.portalFixture = {
   calls: [],
   failServices: false,
   failRemove: false,
+  authenticate: "",
   failTerminals: false,
   serviceTotal: null,
   missingTerminalIDs: [],
@@ -619,6 +621,15 @@ window.fetch = async (url, init) => {
       break;
     }
     case "RemoveTerminal":
+      if (fixture.authenticate)
+        return new Response(null, {
+          headers: {
+            "content-type": "application/grpc-web+proto",
+            "grpc-status": "7",
+            "grpc-message": "Octelium: Authenticator required",
+            "x-octelium-authenticate": fixture.authenticate,
+          },
+        });
       if (fixture.failRemove)
         return new Response(null, {
           status: 503,

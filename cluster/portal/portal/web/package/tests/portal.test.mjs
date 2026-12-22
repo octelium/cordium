@@ -615,6 +615,35 @@ describe("Portal navigation, Services and terminals", () => {
       .waitFor({ state: "detached" });
   });
 
+  it("asks for an Authenticator when a request is denied until it is used", async () => {
+    const path = "/authenticators/authenticate?octelium_step_up=FIDO";
+    await context.route("**/authenticators/**", (route) =>
+      route.fulfill({ contentType: "text/html", body: "Authenticate" }),
+    );
+    await terminals();
+    await page.evaluate((path) => {
+      window.portalFixture.authenticate = path;
+    }, path);
+    await page.getByRole("button", { name: "Close main", exact: true }).click();
+    const dialog = page.getByRole("dialog", {
+      name: "Verify your identity",
+      exact: true,
+    });
+    const [popup] = await Promise.all([
+      context.waitForEvent("page"),
+      dialog.getByRole("button", { name: "Continue", exact: true }).click(),
+    ]);
+    await popup.waitForURL(`https://example.test${path}`);
+    await dialog.waitFor({ state: "detached" });
+    await page.evaluate(() => {
+      window.portalFixture.authenticate = "";
+    });
+    await page.getByRole("button", { name: "Close main", exact: true }).click();
+    await page
+      .getByRole("tab", { name: "main", exact: true })
+      .waitFor({ state: "detached" });
+  });
+
   it("reorders tabs by dragging and keeps arrow-key selection and close history valid", async () => {
     await terminals();
     const main = page.locator('[data-terminal-tab="terminal-main"]');
