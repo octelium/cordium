@@ -71,6 +71,9 @@ type Server struct {
 
 	ctxMain       context.Context
 	ctxMainCancel context.CancelFunc
+	ctxTerm       context.Context
+
+	agentShutdownTermTimeout time.Duration
 
 	wsC          ccordiumv1.WorkspaceServiceClient
 	termC        ccordiumv1.TerminalServiceClient
@@ -165,12 +168,15 @@ type Server struct {
 
 func NewServer(ctx context.Context) (*Server, error) {
 
-	ctx, cancel := context.WithCancel(ctx)
+	ctxMain, cancel := context.WithCancel(ctx)
 
 	ret := &Server{
 
-		ctxMain:       ctx,
+		ctxMain:       ctxMain,
 		ctxMainCancel: cancel,
+		ctxTerm:       ctx,
+
+		agentShutdownTermTimeout: agentShutdownTermTimeout,
 
 		apiShutdownCh:     make(chan struct{}, 10),
 		storageExceededCh: make(chan struct{}, 10),

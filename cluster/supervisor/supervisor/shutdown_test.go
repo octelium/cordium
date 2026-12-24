@@ -18,6 +18,10 @@ package supervisor
 
 import (
 	"context"
+	"fmt"
+	"net"
+	"path"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,6 +32,8 @@ import (
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/health/grpc_health_v1"
 )
 
 func newTestShutdownServer(t *testing.T) *Server {
@@ -198,5 +204,124 @@ func TestAgentExit(t *testing.T) {
 			close(srv.eventLoopDoneCh)
 		})
 		assert.Nil(t, failure)
+	})
+}
+
+type tstAgent struct {
+	ccordiumv1.UnimplementedWorkspaceServiceServer
+	grpc_health_v1.UnimplementedHealthServer
+
+	checkFn    func(ctx context.Context)
+	shutdownFn func(ctx context.Context)
+	shutdowns  atomic.Int32
+}
+
+func (a *tstAgent) Check(ctx context.Context, req *grpc_health_v1.HealthCheckRequest) (*grpc_health_v1.HealthCheckResponse, error) {
+	if a.checkFn != nil {
+		a.checkFn(ctx)
+	}
+	return &grpc_health_v1.HealthCheckResponse{
+		Status: grpc_health_v1.HealthCheckResponse_SERVING,
+	}, nil
+}
+
+func (a *tstAgent) Shutdown(ctx context.Context, req *ccordiumv1.ShutdownRequest) (*ccordiumv1.ShutdownResponse, error) {
+	a.shutdowns.Add(1)
+	if a.shutdownFn != nil {
+		a.shutdownFn(ctx)
+	}
+	return &ccordiumv1.ShutdownResponse{}, nil
+}
+
+func setTestAgent(t *testing.T, srv *Server, agent *tstAgent) {
+	sockPath := path.Join(t.TempDir(), "workspace.sock")
+	lis, err := net.Listen("unix", sockPath)
+	assert.Nil(t, err)
+
+	grpcSrv := grpc.NewServer()
+	ccordiumv1.RegisterWorkspaceServiceServer(grpcSrv, agent)
+	grpc_health_v1.RegisterHealthServer(grpcSrv, agent)
+	go grpcSrv.Serve(lis)
+	t.Cleanup(grpcSrv.Stop)
+
+	conn, err := grpc.NewClient(fmt.Sprintf("unix://%s", sockPath),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	assert.Nil(t, err)
+	t.Cleanup(func() {
+		conn.Close()
+	})
+
+	srv.wsC = ccordiumv1.NewWorkspaceServiceClient(conn)
+	srv.healthCheckC = grpc_health_v1.NewHealthClient(conn)
+	srv.isInitializeRequested = true
+	close(srv.initializeDoneCh)
+}
+
+func TestShutdownAgent(t *testing.T) {
+	waitCtx := func(ctx context.Context) {
+		<-ctx.Done()
+	}
+
+	t.Run("the agent is shut down before the Workspace is stopped", func(t *testing.T) {
+		srv := newTestShutdownServer(t)
+		srv.setWorkspaceState(cordiumv1.Workspace_Status_RUNNING)
+
+		var isDone atomic.Bool
+		agent := &tstAgent{
+			shutdownFn: func(ctx context.Context) {
+				time.Sleep(500 * time.Millisecond)
+				assert.Equal(t, cordiumv1.Workspace_Status_STOPPING, srv.getStatus())
+				isDone.Store(true)
+			},
+		}
+		setTestAgent(t, srv, agent)
+
+		err := srv.doShutdown()
+		assert.Nil(t, err)
+		assert.True(t, isDone.Load())
+		assert.Equal(t, int32(1), agent.shutdowns.Load())
+		assert.Equal(t, cordiumv1.Workspace_Status_STOPPED, srv.getStatus())
+	})
+
+	t.Run("an unresponsive agent does not block the shutdown", func(t *testing.T) {
+		srv := newTestShutdownServer(t)
+		agent := &tstAgent{
+			checkFn:    waitCtx,
+			shutdownFn: waitCtx,
+		}
+		setTestAgent(t, srv, agent)
+
+		startedAt := time.Now()
+		err := srv.doShutdown()
+		assert.Nil(t, err)
+		assert.Equal(t, int32(0), agent.shutdowns.Load())
+		assert.Equal(t, cordiumv1.Workspace_Status_STOPPED, srv.getStatus())
+		assert.Less(t, time.Since(startedAt), 10*time.Second)
+	})
+
+	t.Run("the agent is not awaited for long once the pod is terminated", func(t *testing.T) {
+		srv := newTestShutdownServer(t)
+		srv.agentShutdownTermTimeout = 500 * time.Millisecond
+
+		ctxTerm, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		srv.ctxTerm = ctxTerm
+
+		agent := &tstAgent{
+			shutdownFn: func(ctx context.Context) {
+				time.Sleep(200 * time.Millisecond)
+				cancel()
+				waitCtx(ctx)
+			},
+		}
+		setTestAgent(t, srv, agent)
+
+		startedAt := time.Now()
+		err := srv.doShutdown()
+		assert.Nil(t, err)
+		assert.Equal(t, int32(1), agent.shutdowns.Load())
+		assert.Equal(t, cordiumv1.Workspace_Status_STOPPED, srv.getStatus())
+		assert.Greater(t, time.Since(startedAt), 600*time.Millisecond)
+		assert.Less(t, time.Since(startedAt), 10*time.Second)
 	})
 }

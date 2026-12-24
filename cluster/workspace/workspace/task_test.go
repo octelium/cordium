@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"os/user"
+	"path"
 	"strconv"
 	"strings"
 	"syscall"
@@ -372,4 +373,79 @@ func TestTaskBackgroundFailure(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestShutdown(t *testing.T) {
+	ctx := context.Background()
+
+	newServer := func(t *testing.T, isBuild bool) (*Server, func() int) {
+		srv := newTestSetupServer(t, &cordiumv1.Workspace_Spec{})
+		srv.initReq.Workspace.Status.IsBuild = isBuild
+
+		err := srv.setTaskManager()
+		assert.Nil(t, err)
+
+		filePath := path.Join(t.TempDir(), "pre-stop")
+		err = srv.taskManager.appendTask(&cordiumv1.Workspace_Spec_Runtime_Task{
+			Name: "pre-stop",
+			Run:  fmt.Sprintf("sleep 0.5; echo done >> %s", filePath),
+			Type: cordiumv1.Workspace_Spec_Runtime_Task_PRE_STOP,
+		})
+		assert.Nil(t, err)
+
+		return srv, func() int {
+			out, err := os.ReadFile(filePath)
+			if err != nil {
+				return 0
+			}
+			return strings.Count(string(out), "done")
+		}
+	}
+
+	t.Run("the PRE_STOP tasks are done before the response", func(t *testing.T) {
+		srv, getRuns := newServer(t, false)
+
+		_, err := srv.Shutdown(ctx, &ccordiumv1.ShutdownRequest{})
+		assert.Nil(t, err)
+		assert.Equal(t, 1, getRuns())
+		assert.Equal(t, cordiumv1.Workspace_Status_STOPPING, srv.state)
+		assert.Len(t, srv.buildDoneCh, 1)
+
+		_, err = srv.Shutdown(ctx, &ccordiumv1.ShutdownRequest{})
+		assert.Nil(t, err)
+		err = srv.Close()
+		assert.Nil(t, err)
+		assert.Equal(t, 1, getRuns())
+	})
+
+	t.Run("while the agent is already closing", func(t *testing.T) {
+		srv, getRuns := newServer(t, false)
+
+		go srv.Close()
+		assert.Eventually(t, func() bool {
+			return srv.taskManager.runningTasksLen() > 0
+		}, 5*time.Second, time.Millisecond)
+
+		_, err := srv.Shutdown(ctx, &ccordiumv1.ShutdownRequest{})
+		assert.Nil(t, err)
+		assert.Equal(t, 1, getRuns())
+	})
+
+	t.Run("build", func(t *testing.T) {
+		srv, getRuns := newServer(t, true)
+
+		_, err := srv.Shutdown(ctx, &ccordiumv1.ShutdownRequest{})
+		assert.Nil(t, err)
+		assert.Equal(t, 0, getRuns())
+		assert.Len(t, srv.buildDoneCh, 1)
+	})
+
+	t.Run("before the prepare request", func(t *testing.T) {
+		srv, err := NewServer(ctx)
+		assert.Nil(t, err)
+
+		_, err = srv.Shutdown(ctx, &ccordiumv1.ShutdownRequest{})
+		assert.Nil(t, err)
+		assert.Len(t, srv.buildDoneCh, 1)
+	})
 }

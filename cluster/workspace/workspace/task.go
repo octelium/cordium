@@ -41,7 +41,8 @@ type taskManager struct {
 	tasks      []*task
 	shellPath  string
 	mu         sync.Mutex
-	isClosed   bool
+	closeOnce  sync.Once
+	closeErr   error
 	userInfo   *userInfo
 	doOnCreate bool
 	isBuild    bool
@@ -83,9 +84,15 @@ func (t *taskManager) appendTask(tsk *cordiumv1.Workspace_Spec_Runtime_Task) err
 		return err
 	}
 
-	t.tasks = append(t.tasks, task)
+	t.addTask(task)
 
 	return nil
+}
+
+func (t *taskManager) addTask(tsk *task) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.tasks = append(t.tasks, tsk)
 }
 
 func (t *taskManager) run() error {
@@ -94,7 +101,7 @@ func (t *taskManager) run() error {
 		if err != nil {
 			return err
 		}
-		t.tasks = append(t.tasks, connectTask)
+		t.addTask(connectTask)
 	}
 
 	if ldflags.IsDev() {
@@ -152,8 +159,11 @@ func (t *taskManager) run() error {
 	}()
 
 	ctx, cancelFn := context.WithTimeout(context.Background(), timeout)
-	t.startCancelFn = cancelFn
 	defer cancelFn()
+
+	t.mu.Lock()
+	t.startCancelFn = cancelFn
+	t.mu.Unlock()
 
 	if t.doOnCreate {
 		if err := t.runTasksByType(ctx, cordiumv1.Workspace_Spec_Runtime_Task_ON_CREATE); err != nil {
@@ -190,6 +200,9 @@ func (t *taskManager) runTasksByType(ctx context.Context, typ cordiumv1.Workspac
 }
 
 func (t *taskManager) filterByType(typ cordiumv1.Workspace_Spec_Runtime_Task_Type) []*task {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
 	var ret []*task
 
 	for _, task := range t.tasks {
@@ -239,12 +252,15 @@ func (t *taskManager) getTaskByName(name string) (*task, error) {
 }
 
 func (t *taskManager) close() error {
+	t.closeOnce.Do(func() {
+		t.closeErr = t.doClose()
+	})
+
+	return t.closeErr
+}
+
+func (t *taskManager) doClose() error {
 	t.mu.Lock()
-	if t.isClosed {
-		t.mu.Unlock()
-		return nil
-	}
-	t.isClosed = true
 	if t.startCancelFn != nil {
 		t.startCancelFn()
 	}

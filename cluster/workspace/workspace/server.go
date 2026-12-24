@@ -295,13 +295,45 @@ func (s *Server) Run(ctx context.Context) error {
 	return nil
 }
 
+func (s *Server) Shutdown(ctx context.Context, req *ccordiumv1.ShutdownRequest) (*ccordiumv1.ShutdownResponse, error) {
+	zap.L().Debug("Shutdown requested by the Workspace supervisor")
+
+	s.closeTaskManager()
+	s.signalDone()
+
+	return &ccordiumv1.ShutdownResponse{}, nil
+}
+
+func (s *Server) setTaskManager() error {
+	taskManager, err := s.newTaskManager()
+	if err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.taskManager = taskManager
+
+	return nil
+}
+
+func (s *Server) closeTaskManager() {
+	s.mu.RLock()
+	taskManager := s.taskManager
+	s.mu.RUnlock()
+
+	if taskManager == nil {
+		return
+	}
+
+	if err := taskManager.close(); err != nil {
+		zap.L().Error("Could not close task manager", zap.Error(err))
+	}
+}
+
 func (s *Server) Close() error {
 
-	if s.taskManager != nil {
-		if err := s.taskManager.close(); err != nil {
-			zap.L().Error("Could not close task manager", zap.Error(err))
-		}
-	}
+	s.closeTaskManager()
 
 	if s.grpcSrv != nil {
 
@@ -786,8 +818,7 @@ func (s *Server) doPrepare(ctx context.Context, req *ccordiumv1.PrepareRequest) 
 	s.setEnvVars(ctx)
 
 	if ldflags.IsTest() {
-		s.taskManager, err = s.newTaskManager()
-		if err != nil {
+		if err := s.setTaskManager(); err != nil {
 			return err
 		}
 		s.setState(cordiumv1.Workspace_Status_RUNNING)
@@ -808,8 +839,7 @@ func (s *Server) doPrepare(ctx context.Context, req *ccordiumv1.PrepareRequest) 
 
 	s.setState(cordiumv1.Workspace_Status_PREPARING)
 
-	s.taskManager, err = s.newTaskManager()
-	if err != nil {
+	if err := s.setTaskManager(); err != nil {
 		return err
 	}
 

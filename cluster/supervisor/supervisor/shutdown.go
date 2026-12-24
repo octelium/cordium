@@ -20,9 +20,15 @@ import (
 	"context"
 	"time"
 
+	"github.com/octelium/octelium/apis/cluster/ccordiumv1"
 	"github.com/octelium/octelium/apis/main/cordiumv1"
 	"github.com/octelium/octelium/pkg/utils/ldflags"
 	"go.uber.org/zap"
+)
+
+const (
+	agentShutdownTimeout     = 11 * time.Minute
+	agentShutdownTermTimeout = 40 * time.Second
 )
 
 func (s *Server) doShutdown() error {
@@ -98,6 +104,40 @@ func (s *Server) waitUntilInitializeDone() {
 	}
 }
 
+func (s *Server) shutdownAgent(ctx context.Context) {
+	select {
+	case <-s.initializeDoneCh:
+	default:
+		return
+	}
+
+	if s.wsC == nil {
+		return
+	}
+
+	if err := s.doHealthCheck(); err != nil {
+		zap.L().Warn("The Workspace agent is not serving. No need to shut it down", zap.Error(err))
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, agentShutdownTimeout)
+	defer cancel()
+
+	stopFn := context.AfterFunc(s.ctxTerm, func() {
+		time.AfterFunc(s.agentShutdownTermTimeout, cancel)
+	})
+	defer stopFn()
+
+	zap.L().Debug("Shutting down the Workspace agent")
+
+	if _, err := s.wsC.Shutdown(ctx, &ccordiumv1.ShutdownRequest{}); err != nil {
+		zap.L().Warn("Could not shut down the Workspace agent", zap.Error(err))
+		return
+	}
+
+	zap.L().Debug("The Workspace agent is now shut down")
+}
+
 func (s *Server) doShutdownInner() error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Minute)
@@ -107,6 +147,7 @@ func (s *Server) doShutdownInner() error {
 	zap.L().Debug("Starting inner shutdown", zap.String("lastStatus", lastStatus.String()))
 	s.setStatus(cordiumv1.Workspace_Status_STOPPING)
 	s.waitUntilInitializeDone()
+	s.shutdownAgent(ctx)
 
 	cmds := [][]string{
 		{"podman", "stop", "workspace", "-t", "60"},
