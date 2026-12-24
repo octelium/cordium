@@ -25,9 +25,13 @@ import (
 
 	"context"
 
+	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
+	workspacecommon "github.com/octelium/cordium/cluster/common"
+	"github.com/octelium/cordium/cluster/common/suputils"
 	otests "github.com/octelium/cordium/cluster/common/tests"
 	"github.com/octelium/cordium/cluster/common/wsutils"
+	"github.com/octelium/cordium/cluster/portal/portal/acache"
 	"github.com/octelium/cordium/cluster/supervisor/supervisor"
 	"github.com/octelium/cordium/cluster/workspace/workspace"
 	"github.com/octelium/octelium/apis/cluster/ccordiumv1"
@@ -306,4 +310,72 @@ func TestServer(t *testing.T) {
 	assert.Nil(t, err)
 	time.Sleep(1 * time.Second)
 	assert.True(t, setWinDone && closeDone && stdoutDone)
+}
+
+func TestRunWatchers(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tst, err := otests.Initialize(nil)
+	assert.Nil(t, err, "%+v", err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	fakeC := tst.C
+
+	aCache, err := acache.NewCache()
+	assert.Nil(t, err)
+
+	srv := &Server{
+		octeliumC: fakeC.OcteliumC,
+		aCache:    aCache,
+		supClientMap: suputils.NewSupervisorCtxMap(&metav1.ObjectReference{
+			Uid: uuid.New().String(),
+		}),
+		tunnelSrv: &tunnelSrv{},
+	}
+	srv.dctxMap.dctxMap = make(map[string]*dctx)
+
+	newMembership := func() *cordiumv1.Membership {
+		spcRef := &metav1.ObjectReference{
+			Name: utilrand.GetRandomStringCanonical(8),
+			Uid:  uuid.New().String(),
+		}
+		usrRef := &metav1.ObjectReference{
+			Name: utilrand.GetRandomStringCanonical(8),
+			Uid:  uuid.New().String(),
+		}
+		ret, err := fakeC.OcteliumC.CordiumC().CreateMembership(ctx, &cordiumv1.Membership{
+			Metadata: &metav1.Metadata{
+				Name: workspacecommon.GetMembershipName(spcRef, usrRef),
+			},
+			Spec: &cordiumv1.Membership_Spec{},
+			Status: &cordiumv1.Membership_Status{
+				SpaceRef: spcRef,
+				UserRef:  usrRef,
+			},
+		})
+		assert.Nil(t, err, "%+v", err)
+		return ret
+	}
+
+	isCached := func(itm *cordiumv1.Membership) bool {
+		_, err := aCache.GetMembership(itm.Status.SpaceRef, itm.Status.UserRef)
+		return err == nil
+	}
+
+	existing := newMembership()
+
+	err = srv.runWatchers(ctx)
+	assert.Nil(t, err, "%+v", err)
+	assert.Eventually(t, func() bool { return isCached(existing) }, 5*time.Second, 50*time.Millisecond)
+
+	created := newMembership()
+	assert.Eventually(t, func() bool { return isCached(created) }, 5*time.Second, 50*time.Millisecond)
+
+	_, err = fakeC.OcteliumC.CordiumC().DeleteMembership(ctx, &rmetav1.DeleteOptions{
+		Uid: created.Metadata.Uid,
+	})
+	assert.Nil(t, err, "%+v", err)
+	assert.Eventually(t, func() bool { return !isCached(created) }, 5*time.Second, 50*time.Millisecond)
 }

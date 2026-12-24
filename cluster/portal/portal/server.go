@@ -31,6 +31,7 @@ import (
 	"github.com/octelium/cordium/cluster/common/watchers"
 	"github.com/octelium/cordium/cluster/common/wsutils"
 	"github.com/octelium/cordium/cluster/portal/portal/acache"
+	membershipcontroller "github.com/octelium/cordium/cluster/portal/portal/controllers/memberships"
 	wscontroller "github.com/octelium/cordium/cluster/portal/portal/controllers/workspaces"
 	"github.com/octelium/cordium/cluster/portal/portal/middlewares/auth"
 	"github.com/octelium/octelium/apis/main/metav1"
@@ -215,6 +216,38 @@ func (s *Server) getHTTPHandler(ctx context.Context) (http.Handler, error) {
 	return handler, nil
 }
 
+func (s *Server) runWatchers(ctx context.Context) error {
+	watcher := watchers.NewCordiumV1(s.octeliumC)
+
+	{
+		ctl, err := membershipcontroller.NewController(s.aCache)
+		if err != nil {
+			return err
+		}
+
+		if err := watcher.Membership(ctx, nil,
+			ctl.OnAdd, ctl.OnUpdate, ctl.OnDelete,
+		); err != nil {
+			return err
+		}
+	}
+
+	{
+		ctl, err := wscontroller.NewController(s.aCache, s)
+		if err != nil {
+			return err
+		}
+
+		if err := watcher.Workspace(ctx, nil,
+			ctl.OnAdd, ctl.OnUpdate, ctl.OnDelete,
+		); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 func Run(ctx context.Context) error {
 	if err := commoninit.Run(ctx, nil); err != nil {
 		return err
@@ -234,14 +267,7 @@ func Run(ctx context.Context) error {
 		return err
 	}
 
-	ctl, err := wscontroller.NewController(s.aCache, s)
-	if err != nil {
-		return err
-	}
-
-	if err := watchers.NewCordiumV1(s.octeliumC).Workspace(ctx, nil,
-		ctl.OnAdd, ctl.OnUpdate, ctl.OnDelete,
-	); err != nil {
+	if err := s.runWatchers(ctx); err != nil {
 		return err
 	}
 

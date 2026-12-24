@@ -402,6 +402,46 @@ func TestTunnelServer(t *testing.T) {
 
 		assert.Equal(t, http.StatusUnauthorized, doReq(usrOther.Session,
 			fmt.Sprintf("port_3000_%s.%s.example.com", wsShared.Metadata.Name, "svc")))
+
+		defaultHost := fmt.Sprintf("%s.%s.example.com", wsShared.Metadata.Name, "svc")
+		assert.Equal(t, http.StatusUnauthorized, doReq(usrOther.Session, defaultHost))
+
+		wsShared.Spec.Applications[0].IsDefault = true
+		err = acache.SetWorkspace(wsShared)
+		assert.Nil(t, err)
+		assert.Equal(t, http.StatusOK, doReq(usrOther.Session, defaultHost))
+
+		wsShared.Status.SpaceRef = &metav1.ObjectReference{
+			Name: utilrand.GetRandomStringCanonical(8),
+			Uid:  uuid.New().String(),
+		}
+		wsShared.Status.SharedPorts[0].Mode = cordiumv1.Workspace_Status_SharedPort_MEMBERS
+		err = acache.SetWorkspace(wsShared)
+		assert.Nil(t, err)
+		assert.Equal(t, http.StatusUnauthorized, doReq(usrOther.Session, defaultHost))
+
+		membership := &cordiumv1.Membership{
+			Metadata: &metav1.Metadata{
+				Name: workspacecommon.GetMembershipName(
+					wsShared.Status.SpaceRef, umetav1.GetObjectReference(usrOther.Usr)),
+			},
+			Spec: &cordiumv1.Membership_Spec{},
+			Status: &cordiumv1.Membership_Status{
+				SpaceRef: wsShared.Status.SpaceRef,
+				UserRef:  umetav1.GetObjectReference(usrOther.Usr),
+			},
+		}
+		err = acache.SetMembership(membership)
+		assert.Nil(t, err)
+		assert.Equal(t, http.StatusOK, doReq(usrOther.Session, defaultHost))
+		assert.Equal(t, http.StatusOK, doReq(usrOther.Session,
+			fmt.Sprintf("%s_%s.%s.example.com", appName, wsShared.Metadata.Name, "svc")))
+		assert.Equal(t, http.StatusUnauthorized, doReq(usrOther.Session,
+			fmt.Sprintf("port_3000_%s.%s.example.com", wsShared.Metadata.Name, "svc")))
+
+		err = acache.DeleteMembership(membership)
+		assert.Nil(t, err)
+		assert.Equal(t, http.StatusUnauthorized, doReq(usrOther.Session, defaultHost))
 	})
 
 	time.Sleep(2 * time.Second)

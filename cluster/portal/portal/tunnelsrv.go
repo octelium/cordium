@@ -239,7 +239,21 @@ func parseWorkspaceAppDomain(u string) (*regexResult, error) {
 	return ret, nil
 }
 
+func getApplicationName(i *regexResult, ws *cordiumv1.Workspace) string {
+	switch {
+	case i.port != 0:
+		return ""
+	case i.application != "":
+		return i.application
+	default:
+		return ucordiumv1.ToWorkspace(ws).GetDefaultApplication().GetName()
+	}
+}
+
 func (s *tunnelSrv) canAccessSharedApplication(ws *cordiumv1.Workspace, name string, userRef *metav1.ObjectReference) bool {
+	if name == "" {
+		return false
+	}
 
 	for _, sharedPort := range ws.Status.SharedPorts {
 		if sharedPort.ApplicationName == name {
@@ -331,8 +345,7 @@ func (s *tunnelSrv) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch {
 	case ws.Status.UserRef.Uid == sess.Status.UserRef.Uid:
-	case reqInfo.application != "" &&
-		s.canAccessSharedApplication(ws, reqInfo.application, sess.Status.UserRef):
+	case s.canAccessSharedApplication(ws, getApplicationName(reqInfo, ws), sess.Status.UserRef):
 	default:
 		w.WriteHeader(http.StatusUnauthorized)
 		return
