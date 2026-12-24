@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
@@ -37,6 +38,7 @@ import (
 	"github.com/octelium/octelium/pkg/utils/ldflags"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
+	"google.golang.org/grpc/status"
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
 	k8smetav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
@@ -129,16 +131,16 @@ func (c *Controller) OnAdd(ctx context.Context, ws *cordiumv1.Workspace) error {
 		return nil
 	}
 
+	if ws.Status.State == cordiumv1.Workspace_Status_INIT_REQUEST {
+		return c.startWorkspace(ctx, ws)
+	}
+
 	if err := c.setPersistentVolumeClaim(ctx, ws); err != nil {
 		return errors.Errorf("Could not set persistentVolumeClaim: %+v", err)
 	}
 
-	if ws.Status.State != cordiumv1.Workspace_Status_INIT_REQUEST {
-		zap.S().Debugf("Workspace: %s is not in init mode. Nothing to be done....", ws.Metadata.Name)
-		return c.ResumeWorkspace(ctx, ws)
-	}
-
-	return c.startWorkspace(ctx, ws)
+	zap.S().Debugf("Workspace: %s is not in init mode. Nothing to be done....", ws.Metadata.Name)
+	return c.ResumeWorkspace(ctx, ws)
 }
 
 func (c *Controller) setWatcher(ws *cordiumv1.Workspace, isResumed bool) (*statusWatcher, error) {
@@ -210,18 +212,74 @@ func (c *Controller) ResumeWorkspace(ctx context.Context, ws *cordiumv1.Workspac
 	return nil
 }
 
+func isPermanentStartErr(err error) bool {
+	return isPermanentErr(err) ||
+		k8serr.IsForbidden(err) || k8serr.IsInvalid(err) ||
+		k8serr.IsBadRequest(err) || k8serr.IsMethodNotSupported(err)
+}
+
 func (c *Controller) startWorkspace(ctx context.Context, ws *cordiumv1.Workspace) error {
+	backoff := minRetryBackoff
+	deadline := time.Now().Add(startTimeout)
+
+	var err error
+	for {
+		if err = c.doStartWorkspace(ctx, ws); err == nil ||
+			isPermanentStartErr(err) || time.Now().After(deadline) {
+			break
+		}
+
+		zap.L().Warn("Could not start the Workspace. Trying again...",
+			zap.String("name", ws.Metadata.Name), zap.Error(err))
+
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(backoff):
+		}
+
+		backoff = min(backoff*2, maxRetryBackoff)
+
+		if isRequested, err := c.isStartRequested(ctx, ws); err == nil && !isRequested {
+			zap.L().Debug("The Workspace start is not requested anymore",
+				zap.String("name", ws.Metadata.Name))
+			return c.doOnDeleteK8s(ctx, ws)
+		}
+	}
+	if err == nil {
+		return nil
+	}
+
+	if err := c.doOnDeleteK8s(ctx, ws); err != nil {
+		zap.L().Warn("Could not delete k8s resources after a start failure",
+			zap.String("name", ws.Metadata.Name), zap.Error(err))
+	}
+
+	return c.setWorkspaceStartFailure(ctx, ws, getStartFailure(err))
+}
+
+func (c *Controller) isStartRequested(ctx context.Context, ws *cordiumv1.Workspace) (bool, error) {
+	cur, err := c.octeliumC.CordiumC().GetWorkspace(ctx, &rmetav1.GetOptions{Uid: ws.Metadata.Uid})
+	if err != nil {
+		if grpcerr.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+
+	return cur.Status.State == cordiumv1.Workspace_Status_INIT_REQUEST &&
+		cur.Status.GetRun().GetId() == ws.Status.GetRun().GetId(), nil
+}
+
+func (c *Controller) doStartWorkspace(ctx context.Context, ws *cordiumv1.Workspace) error {
 
 	{
 		if err := c.setPersistentVolumeClaim(ctx, ws); err != nil {
-			return errors.Errorf("Could not set persistentVolumeClaim: %+v", err)
+			return errors.Wrap(err, "Could not set persistentVolumeClaim")
 		}
 	}
 
 	if _, err := c.resolveVolumeMounts(ctx, ws); err != nil {
-		if volErr, ok := err.(*wsutils.VolumeMountError); ok {
-			return c.setWorkspaceStartFailure(ctx, ws, getVolumeMountFailure(volErr))
-		}
 		return err
 	}
 
@@ -234,6 +292,11 @@ func (c *Controller) startWorkspace(ctx context.Context, ws *cordiumv1.Workspace
 	}
 
 	if watcher == nil {
+		if cur := c.getWatcher(ws.Metadata.Uid); cur != nil &&
+			cur.ws.Status.GetRun().GetId() != ws.Status.GetRun().GetId() {
+			return errors.Errorf("The previous run of the Workspace is still being stopped")
+		}
+
 		zap.L().Debug("A watcher already exists for the Workspace. No need to start it again",
 			zap.String("uid", ws.Metadata.Uid), zap.String("name", ws.Metadata.Name))
 		return nil
@@ -363,13 +426,23 @@ func (c *Controller) stopWorkspace(ctx context.Context, ws *cordiumv1.Workspace)
 	return nil
 }
 
-func getVolumeMountFailure(err *wsutils.VolumeMountError) *cordiumv1.Workspace_Status_Failure {
-	return &cordiumv1.Workspace_Status_Failure{
-		Message: err.Error(),
-		Type: &cordiumv1.Workspace_Status_Failure_Volume_{
-			Volume: &cordiumv1.Workspace_Status_Failure_Volume{
-				Name: err.Volume,
+func getStartFailure(err error) *cordiumv1.Workspace_Status_Failure {
+	var volErr *wsutils.VolumeMountError
+	if errors.As(err, &volErr) {
+		return &cordiumv1.Workspace_Status_Failure{
+			Message: volErr.Error(),
+			Type: &cordiumv1.Workspace_Status_Failure_Volume_{
+				Volume: &cordiumv1.Workspace_Status_Failure_Volume{
+					Name: volErr.Volume,
+				},
 			},
+		}
+	}
+
+	return &cordiumv1.Workspace_Status_Failure{
+		Message: fmt.Sprintf("Could not start the Workspace: %s", status.Convert(err).Message()),
+		Type: &cordiumv1.Workspace_Status_Failure_StartupUnknown_{
+			StartupUnknown: &cordiumv1.Workspace_Status_Failure_StartupUnknown{},
 		},
 	}
 }
@@ -446,6 +519,11 @@ func (c *Controller) setWorkspaceStartFailure(ctx context.Context,
 	var sessionRef *metav1.ObjectReference
 
 	if err := c.updateWorkspace(ctx, ws.Metadata.Uid, func(cur *cordiumv1.Workspace) bool {
+		if cur.Status.GetRun().GetId() != ws.Status.GetRun().GetId() ||
+			ucordiumv1.ToWorkspace(cur).IsStopped() {
+			return false
+		}
+
 		if cur.Status.SessionRef != nil {
 			sessionRef = cur.Status.SessionRef
 		}

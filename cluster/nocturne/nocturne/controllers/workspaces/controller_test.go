@@ -41,10 +41,17 @@ import (
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
+	"github.com/octelium/octelium/pkg/grpcerr"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/stretchr/testify/assert"
 	"golang.org/x/crypto/ssh"
 	"google.golang.org/grpc"
+	k8serr "k8s.io/apimachinery/pkg/api/errors"
+	k8smetav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 type testClient struct {
@@ -397,4 +404,182 @@ func TestStopWorkspaceStaleObject(t *testing.T) {
 	})
 
 	ctl.WaitUntilAllWatchersClosed()
+}
+
+func TestStartWorkspaceErrors(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tst, err := otests.Initialize(nil)
+	assert.Nil(t, err, "%+v", err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	fakeC := tst.C
+
+	startTestSupervisor(t, &tstSupervisor{})
+
+	adminSrv := admin.NewServer(&admin.Opts{
+		OcteliumC:  fakeC.OcteliumC,
+		IsEmbedded: true,
+	})
+
+	regionRef := &metav1.ObjectReference{
+		Name: utilrand.GetRandomStringCanonical(8),
+		Uid:  vutils.UUIDv4(),
+	}
+
+	createWorkspace := func(t *testing.T) (*cordiumv1.Workspace, *tstuser.User) {
+		usr, err := tstuser.NewUserWithType(fakeC.OcteliumC, adminSrv, nil, nil, corev1.User_Spec_HUMAN, corev1.Session_Status_CLIENT)
+		assert.Nil(t, err)
+
+		ws, err := fakeC.OcteliumC.CordiumC().CreateWorkspace(ctx, &cordiumv1.Workspace{
+			Metadata: &metav1.Metadata{
+				Name: wsutils.GenWorkspaceName(),
+			},
+			Spec: &cordiumv1.Workspace_Spec{},
+			Status: &cordiumv1.Workspace_Status{
+				State:      cordiumv1.Workspace_Status_INIT_REQUEST,
+				UserRef:    umetav1.GetObjectReference(usr.Usr),
+				SessionRef: umetav1.GetObjectReference(usr.Session),
+				RegionRef:  regionRef,
+				Run: &cordiumv1.Workspace_Status_Run{
+					Id: utilrand.GetRandomStringCanonical(8),
+				},
+			},
+		})
+		assert.Nil(t, err)
+		return ws, usr
+	}
+
+	getWorkspace := func(ws *cordiumv1.Workspace) *cordiumv1.Workspace {
+		ret, err := fakeC.OcteliumC.CordiumC().GetWorkspace(ctx, &rmetav1.GetOptions{Uid: ws.Metadata.Uid})
+		assert.Nil(t, err)
+		return ret
+	}
+
+	newK8sC := func(resource string, errs ...error) *k8sfake.Clientset {
+		ret := k8sfake.NewClientset()
+		ret.PrependReactor("create", resource,
+			func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if len(errs) == 0 {
+					return false, nil, nil
+				}
+				err := errs[0]
+				errs = errs[1:]
+				return true, nil, err
+			})
+		return ret
+	}
+
+	t.Run("a permanent error stops the Workspace with a failure", func(t *testing.T) {
+		for _, resource := range []string{"persistentvolumeclaims", "deployments"} {
+			ws, usr := createWorkspace(t)
+
+			ctl := newTestController(ctx, t, fakeC, regionRef)
+			ctl.k8sC = newK8sC(resource, k8serr.NewForbidden(
+				schema.GroupResource{Resource: resource}, ws.Metadata.Name, fmt.Errorf("exceeded quota")))
+
+			err := ctl.OnAdd(ctx, ws)
+			assert.Nil(t, err, "%+v", err)
+			assert.Nil(t, ctl.getWatcher(ws.Metadata.Uid))
+
+			cur := getWorkspace(ws)
+			assert.Equal(t, cordiumv1.Workspace_Status_STOPPED, cur.Status.State)
+			assert.Equal(t, cordiumv1.Workspace_Status_STOPPING_REASON_ERROR, cur.Status.StoppingReason)
+			assert.NotNil(t, cur.Status.Failure.GetStartupUnknown())
+			assert.Contains(t, cur.Status.Failure.GetMessage(), "exceeded quota")
+			assert.True(t, pbutils.IsEqual(cur.Status.Failure, cur.Status.Run.Failure))
+
+			_, err = fakeC.OcteliumC.CoreC().GetSession(ctx, &rmetav1.GetOptions{Uid: usr.Session.Metadata.Uid})
+			assert.NotNil(t, err)
+			assert.True(t, grpcerr.IsNotFound(err))
+
+			_, err = ctl.k8sC.CoreV1().ConfigMaps(ns).Get(ctx, getK8sRscName(ws), k8smetav1.GetOptions{})
+			assert.True(t, k8serr.IsNotFound(err))
+
+			ctl.WaitUntilAllWatchersClosed()
+		}
+	})
+
+	t.Run("a transient error is retried", func(t *testing.T) {
+		ws, _ := createWorkspace(t)
+
+		ctl := newTestController(ctx, t, fakeC, regionRef)
+		ctl.k8sC = newK8sC("deployments",
+			k8serr.NewServiceUnavailable("unavailable"), k8serr.NewServiceUnavailable("unavailable"))
+
+		err := ctl.OnAdd(ctx, ws)
+		assert.Nil(t, err, "%+v", err)
+
+		wtchr := ctl.getWatcher(ws.Metadata.Uid)
+		assert.NotNil(t, wtchr)
+
+		cur := getWorkspace(ws)
+		assert.Equal(t, cordiumv1.Workspace_Status_INIT_REQUEST, cur.Status.State)
+		assert.Nil(t, cur.Status.Failure)
+
+		_, err = ctl.k8sC.AppsV1().Deployments(ns).Get(ctx, getK8sRscName(ws), k8smetav1.GetOptions{})
+		assert.Nil(t, err)
+
+		err = wtchr.detach()
+		assert.Nil(t, err)
+		ctl.WaitUntilAllWatchersClosed()
+	})
+
+	t.Run("a start that is not requested anymore is not retried", func(t *testing.T) {
+		ws, _ := createWorkspace(t)
+
+		cur := pbutils.Clone(ws).(*cordiumv1.Workspace)
+		cur.Status.State = cordiumv1.Workspace_Status_STOPPING_REQUEST
+		_, err := fakeC.OcteliumC.CordiumC().UpdateWorkspace(ctx, cur)
+		assert.Nil(t, err)
+
+		ctl := newTestController(ctx, t, fakeC, regionRef)
+		ctl.k8sC = newK8sC("deployments", k8serr.NewServiceUnavailable("unavailable"))
+
+		err = ctl.OnAdd(ctx, ws)
+		assert.Nil(t, err, "%+v", err)
+		assert.Nil(t, ctl.getWatcher(ws.Metadata.Uid))
+		assert.Equal(t, cordiumv1.Workspace_Status_STOPPING_REQUEST, getWorkspace(ws).Status.State)
+
+		_, err = ctl.k8sC.CoreV1().ConfigMaps(ns).Get(ctx, getK8sRscName(ws), k8smetav1.GetOptions{})
+		assert.True(t, k8serr.IsNotFound(err))
+		ctl.WaitUntilAllWatchersClosed()
+	})
+
+	t.Run("a new run waits for the previous one", func(t *testing.T) {
+		ws, _ := createWorkspace(t)
+
+		ctl := newTestController(ctx, t, fakeC, regionRef)
+		ctl.k8sC = newK8sC("deployments")
+
+		prev := pbutils.Clone(ws).(*cordiumv1.Workspace)
+		prev.Status.Run.Id = utilrand.GetRandomStringCanonical(8)
+		prevWtchr, err := ctl.setWatcher(prev, false)
+		assert.Nil(t, err)
+
+		go func() {
+			time.Sleep(500 * time.Millisecond)
+			prevWtchr.detach()
+		}()
+
+		err = ctl.OnUpdate(ctx, ws, &cordiumv1.Workspace{
+			Status: &cordiumv1.Workspace_Status{
+				State: cordiumv1.Workspace_Status_STOPPED,
+			},
+		})
+		assert.Nil(t, err, "%+v", err)
+
+		wtchr := ctl.getWatcher(ws.Metadata.Uid)
+		assert.NotNil(t, wtchr)
+		assert.NotEqual(t, prevWtchr, wtchr)
+
+		_, err = ctl.k8sC.AppsV1().Deployments(ns).Get(ctx, getK8sRscName(ws), k8smetav1.GetOptions{})
+		assert.Nil(t, err)
+
+		err = wtchr.detach()
+		assert.Nil(t, err)
+		ctl.WaitUntilAllWatchersClosed()
+	})
 }

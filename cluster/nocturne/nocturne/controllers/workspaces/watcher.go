@@ -45,7 +45,6 @@ import (
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health/grpc_health_v1"
-	"google.golang.org/grpc/status"
 	k8smetav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -57,7 +56,8 @@ const (
 	supInitTimeout        = 5 * time.Minute
 	supInitTimeoutResumed = 15 * time.Minute
 
-	initTimeout = 15 * time.Minute
+	startTimeout = 2 * time.Minute
+	initTimeout  = 15 * time.Minute
 
 	maxUpdateStatusAttempts = 10
 
@@ -450,7 +450,8 @@ func (c *statusWatcher) doClose(isDetach bool) error {
 }
 
 func isPermanentErr(err error) bool {
-	if _, ok := err.(*wsutils.VolumeMountError); ok {
+	var volErr *wsutils.VolumeMountError
+	if errors.As(err, &volErr) {
 		return true
 	}
 
@@ -692,19 +693,8 @@ func (c *statusWatcher) startInit(ctx context.Context) {
 }
 
 func (c *statusWatcher) onInitFailure(ctx context.Context, initErr error) {
-	failure := &cordiumv1.Workspace_Status_Failure{
-		Message: fmt.Sprintf("Could not initialize the Workspace: %s", status.Convert(initErr).Message()),
-		Type: &cordiumv1.Workspace_Status_Failure_StartupUnknown_{
-			StartupUnknown: &cordiumv1.Workspace_Status_Failure_StartupUnknown{},
-		},
-	}
-
-	if volErr, ok := initErr.(*wsutils.VolumeMountError); ok {
-		failure = getVolumeMountFailure(volErr)
-	}
-
 	c.mu.Lock()
-	c.failure = failure
+	c.failure = getStartFailure(initErr)
 	c.mu.Unlock()
 
 	if err := c.doWithRetry(ctx, func(ctx context.Context) error {
