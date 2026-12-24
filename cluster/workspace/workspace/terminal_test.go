@@ -31,6 +31,7 @@ import (
 	"github.com/octelium/octelium/pkg/grpcerr"
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/zap"
+	"google.golang.org/grpc"
 )
 
 func TestTerminal(t *testing.T) {
@@ -575,4 +576,117 @@ func TestExecCleanup(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	assert.Equal(t, 0, srv.taskManager.runningTasksLen())
+}
+
+type tstListenTerminalSrv struct {
+	grpc.ServerStream
+	ctx     context.Context
+	sendCh  chan struct{}
+	recvdCh chan *ccordiumv1.ListenTerminalResponse
+}
+
+func (s *tstListenTerminalSrv) Context() context.Context {
+	return s.ctx
+}
+
+func (s *tstListenTerminalSrv) Send(msg *ccordiumv1.ListenTerminalResponse) error {
+	select {
+	case <-s.sendCh:
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	}
+	s.recvdCh <- msg
+	return nil
+}
+
+func newTestTerminalWithoutShell(srv *Server, id string) *terminal {
+	ret := &terminal{
+		id:            id,
+		stdinCh:       make(chan []byte, 2),
+		stdoutCh:      make(chan []byte, 1000),
+		stdoutCloseCh: make(chan struct{}, 2),
+		doneCh:        make(chan struct{}),
+		termSrv:       &srv.terminalSrv,
+	}
+	ret.closeCh.ch = make(chan struct{})
+	ret.subscribers.subscribersMap = map[string]*terminalSubscription{}
+
+	srv.terminalSrv.mu.Lock()
+	srv.terminalSrv.termMap[id] = ret
+	srv.terminalSrv.mu.Unlock()
+
+	return ret
+}
+
+func TestListenTerminalSlowClient(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	srv := &Server{}
+	srv.terminalSrv.termMap = make(map[string]*terminal)
+
+	term := newTestTerminalWithoutShell(srv, "tst-abcd")
+	go term.startSendLoop(ctx)
+
+	listen := func() *tstListenTerminalSrv {
+		ret := &tstListenTerminalSrv{
+			ctx:     ctx,
+			sendCh:  make(chan struct{}),
+			recvdCh: make(chan *ccordiumv1.ListenTerminalResponse, 100),
+		}
+		go srv.ListenTerminal(&ccordiumv1.ListenTerminalRequest{
+			Id: term.id,
+		}, ret)
+		return ret
+	}
+
+	getStdout := func(strm *tstListenTerminalSrv, size int) string {
+		var ret []byte
+		for len(ret) < size {
+			select {
+			case msg := <-strm.recvdCh:
+				ret = append(ret, msg.GetStdout().GetData()...)
+			case <-ctx.Done():
+				return string(ret)
+			}
+		}
+		return string(ret)
+	}
+
+	fast := listen()
+	close(fast.sendCh)
+	assert.NotNil(t, (<-fast.recvdCh).GetWindowSize())
+
+	term.stdoutCh <- []byte("a")
+	assert.Equal(t, "a", getStdout(fast, 1))
+
+	slow := listen()
+	time.Sleep(100 * time.Millisecond)
+
+	term.stdoutCh <- []byte("b")
+	term.stdoutCh <- []byte("c")
+	assert.Equal(t, "bc", getStdout(fast, 2))
+
+	close(slow.sendCh)
+	assert.Equal(t, "abc", getStdout(slow, 3))
+}
+
+func TestWriteDataTerminalSize(t *testing.T) {
+	srv := &Server{}
+	srv.terminalSrv.termMap = make(map[string]*terminal)
+	term := newTestTerminalWithoutShell(srv, "tst-abcd")
+
+	_, err := srv.WriteDataTerminal(context.Background(), &ccordiumv1.WriteDataTerminalRequest{
+		Id:   term.id,
+		Data: make([]byte, 10000),
+	})
+	assert.Nil(t, err, "%+v", err)
+	assert.Equal(t, 10000, len(<-term.stdinCh))
+
+	_, err = srv.WriteDataTerminal(context.Background(), &ccordiumv1.WriteDataTerminalRequest{
+		Id:   term.id,
+		Data: make([]byte, 10001),
+	})
+	assert.NotNil(t, err)
+	assert.True(t, grpcerr.IsInvalidArg(err))
 }

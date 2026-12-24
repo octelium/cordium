@@ -119,7 +119,7 @@ func (s *Server) WriteTerminalData(ctx context.Context, req *cordiumv1.WriteTerm
 		return nil, err
 	}
 
-	if len(req.Data) > 10000 {
+	if len(req.Data) > wsutils.MaxTerminalDataSize {
 		return nil, grpcutils.InvalidArg("Data size is too big")
 	}
 

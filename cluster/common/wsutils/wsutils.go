@@ -140,6 +140,8 @@ func SSHServiceName() string {
 var rgxTerminalID = regexp.MustCompile(
 	`^[a-z][a-z0-9]{2,6}-[a-z0-9]{4}$`)
 
+const MaxTerminalDataSize = 10000
+
 func CheckTerminalID(arg string) error {
 	if !rgxTerminalID.MatchString(arg) {
 		return grpcutils.InvalidArg("Invalid Terminal ID")

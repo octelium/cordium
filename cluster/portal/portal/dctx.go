@@ -299,7 +299,7 @@ func (c *dctx) handleClientMsg(ctx context.Context, msg *cordiumv1.ClientMessage
 			return nil
 		}
 
-		if dataLen > 6000 {
+		if dataLen > wsutils.MaxTerminalDataSize {
 			return errors.Errorf("Data length is too high")
 		}
 

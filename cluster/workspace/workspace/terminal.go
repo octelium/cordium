@@ -31,6 +31,7 @@ import (
 
 	"github.com/creack/pty"
 	"github.com/moby/term"
+	"github.com/octelium/cordium/cluster/common/wsutils"
 	"github.com/octelium/octelium/apis/cluster/ccordiumv1"
 	"github.com/octelium/octelium/apis/main/cordiumv1"
 	"github.com/octelium/octelium/cluster/common/grpcutils"
@@ -388,14 +389,7 @@ func (t *terminal) startSendLoop(ctx context.Context) {
 			if !ok {
 				return
 			}
-			t.setBuf(buf[:])
-			t.publishMsg(&ccordiumv1.ListenTerminalResponse{
-				Type: &ccordiumv1.ListenTerminalResponse_Stdout_{
-					Stdout: &ccordiumv1.ListenTerminalResponse_Stdout{
-						Data: buf[:],
-					},
-				},
-			})
+			t.handleStdout(buf)
 		}
 	}
 }
@@ -516,7 +510,7 @@ func (t *terminal) close() error {
 	return nil
 }
 
-func (t *terminal) setBuf(arg []byte) {
+func (t *terminal) handleStdout(arg []byte) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -525,6 +519,42 @@ func (t *terminal) setBuf(arg []byte) {
 	if len(t.buf) > maxSizeTermBuf {
 		t.buf = t.buf[len(t.buf)-maxSizeTermBuf:]
 	}
+
+	t.publishMsg(&ccordiumv1.ListenTerminalResponse{
+		Type: &ccordiumv1.ListenTerminalResponse_Stdout_{
+			Stdout: &ccordiumv1.ListenTerminalResponse_Stdout{
+				Data: arg,
+			},
+		},
+	})
+}
+
+func (t *terminal) attach() (*terminalSubscription, []*ccordiumv1.ListenTerminalResponse) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+
+	msgs := []*ccordiumv1.ListenTerminalResponse{
+		{
+			Type: &ccordiumv1.ListenTerminalResponse_WindowSize_{
+				WindowSize: &ccordiumv1.ListenTerminalResponse_WindowSize{
+					Cols: uint32(t.winSize.width),
+					Rows: uint32(t.winSize.height),
+				},
+			},
+		},
+	}
+
+	if len(t.buf) > 0 {
+		msgs = append(msgs, &ccordiumv1.ListenTerminalResponse{
+			Type: &ccordiumv1.ListenTerminalResponse_Stdout_{
+				Stdout: &ccordiumv1.ListenTerminalResponse_Stdout{
+					Data: slices.Clone(t.buf),
+				},
+			},
+		})
+	}
+
+	return t.subscribe(), msgs
 }
 
 func (s *Server) CreateTerminal(ctx context.Context, req *ccordiumv1.CreateTerminalRequest) (*ccordiumv1.CreateTerminalResponse, error) {
@@ -618,12 +648,16 @@ func (s *Server) ListenTerminal(req *ccordiumv1.ListenTerminalRequest, srv ccord
 		return grpcutils.InvalidArg("Terminal not found")
 	}
 
-	if err := term.sendInitListenMsg(srv); err != nil {
-		return err
-	}
-
-	sub := term.subscribe()
+	sub, initMsgs := term.attach()
 	defer term.unsubscribe(sub.id)
+
+	for _, msg := range initMsgs {
+		if err := srv.Send(msg); err != nil {
+			zap.L().Error("Could not send initial terminal msg",
+				zap.String("id", term.id), zap.Error(err))
+			return grpcutils.InternalWithErr(err)
+		}
+	}
 
 	zap.L().Debug("Starting ListenTerminal loop",
 		zap.String("id", term.id),
@@ -667,39 +701,6 @@ func (t *terminal) drainSubscription(srv ccordiumv1.TerminalService_ListenTermin
 	}
 }
 
-func (term *terminal) sendInitListenMsg(srv ccordiumv1.TerminalService_ListenTerminalServer) error {
-	term.mu.RLock()
-	defer term.mu.RUnlock()
-
-	if err := srv.Send(&ccordiumv1.ListenTerminalResponse{
-		Type: &ccordiumv1.ListenTerminalResponse_WindowSize_{
-			WindowSize: &ccordiumv1.ListenTerminalResponse_WindowSize{
-				Cols: uint32(term.winSize.width),
-				Rows: uint32(term.winSize.height),
-			},
-		},
-	}); err != nil {
-		zap.L().Error("Could not send initial terminal winSize",
-			zap.String("id", term.id), zap.Error(err))
-		return grpcutils.InternalWithErr(err)
-	}
-	if len(term.buf) > 0 {
-		if err := srv.Send(&ccordiumv1.ListenTerminalResponse{
-			Type: &ccordiumv1.ListenTerminalResponse_Stdout_{
-				Stdout: &ccordiumv1.ListenTerminalResponse_Stdout{
-					Data: term.buf[:],
-				},
-			},
-		}); err != nil {
-			zap.L().Error("Could not send initial terminal stdout",
-				zap.String("id", term.id), zap.Error(err))
-			return grpcutils.InternalWithErr(err)
-		}
-	}
-
-	return nil
-}
-
 func (s *Server) WriteDataTerminal(ctx context.Context, req *ccordiumv1.WriteDataTerminalRequest) (*ccordiumv1.WriteDataTerminalResponse, error) {
 	term, ok := s.terminalSrv.get(req.Id)
 	if !ok {
@@ -710,7 +711,7 @@ func (s *Server) WriteDataTerminal(ctx context.Context, req *ccordiumv1.WriteDat
 	if dataLen == 0 {
 		return &ccordiumv1.WriteDataTerminalResponse{}, nil
 	}
-	if dataLen > 5000 {
+	if dataLen > wsutils.MaxTerminalDataSize {
 		return nil, grpcutils.InvalidArg("Data buffer size is too large")
 	}
 
