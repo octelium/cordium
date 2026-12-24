@@ -15625,8 +15625,9 @@ func (x *ClusterConfig_Spec_Workspace_Storage_VolumeSnapshotClass) GetRules() []
 // Rule is a single storage class selection rule.
 type ClusterConfig_Spec_Workspace_Storage_StorageClass_Rule struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Condition is evaluated against the Workspace that is being
-	// provisioned (i.e. `workspace`).
+	// Condition is evaluated against the request context which
+	// contains the Workspace that is being provisioned (i.e.
+	// `ctx.workspace`).
 	Condition *Condition `protobuf:"bytes,1,opt,name=condition,proto3" json:"condition,omitempty"`
 	// StorageClass is the name of the Kubernetes StorageClass that is
 	// used once the Condition matches.
