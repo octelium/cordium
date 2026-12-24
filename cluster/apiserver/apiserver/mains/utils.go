@@ -62,25 +62,13 @@ func (s *Server) getSpaceFromSpaceRef(ctx context.Context, spaceRef *metav1.Obje
 }
 
 func (s *Server) getMemberSpaceFromSpaceRef(ctx context.Context, spaceRef *metav1.ObjectReference) (*cordiumv1.Space, error) {
-	if spaceRef == nil {
-		return nil, grpcutils.InvalidArg("SpaceRef is not provided")
-	}
-
-	if err := apivalidation.CheckGetOptions(
-		apivalidation.ObjectReferenceToGetOptions(getFullResourceRefSpace(ctx, spaceRef)),
-		&apivalidation.CheckGetOptionsOpts{
-			ParentsMust: 1,
-		}); err != nil {
-		return nil, err
-	}
-
-	if err := commonw.CheckIsMember(ctx, s.octeliumC, spaceRef); err != nil {
-		return nil, err
-	}
-
-	org, err := s.octeliumC.CordiumC().GetSpace(ctx, apivalidation.ObjectReferenceToRGetOptions(spaceRef))
+	org, err := s.getSpaceFromSpaceRef(ctx, spaceRef)
 	if err != nil {
-		return nil, serr.K8sNotFoundOrInternalWithErr(err)
+		return nil, err
+	}
+
+	if err := commonw.CheckIsMember(ctx, s.octeliumC, umetav1.GetObjectReference(org)); err != nil {
+		return nil, err
 	}
 
 	return org, nil

@@ -27,6 +27,7 @@ import (
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
 	"github.com/octelium/octelium/cluster/common/tests/tstuser"
+	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/octelium/octelium/pkg/grpcerr"
@@ -225,5 +226,74 @@ func TestDoCanOwnSpaceDenyRules(t *testing.T) {
 				},
 			}))
 		})
+	}
+}
+
+func TestMemberSpaceFromSpaceRef(t *testing.T) {
+
+	tst, err := otests.Initialize(nil)
+	assert.Nil(t, err, "%+v", err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	fakeC := tst.C
+	tstAllowAllOwnSpace(t, fakeC.OcteliumC)
+	srv, err := NewServer(context.Background(), fakeC.OcteliumC)
+	assert.Nil(t, err)
+	adminSrv := admin.NewServer(&admin.Opts{
+		OcteliumC:  fakeC.OcteliumC,
+		IsEmbedded: true,
+	})
+
+	usr, err := tstuser.NewUserWithType(fakeC.OcteliumC, adminSrv, nil, nil, corev1.User_Spec_HUMAN, corev1.Session_Status_CLIENTLESS)
+	assert.Nil(t, err)
+	usrOther, err := tstuser.NewUserWithType(fakeC.OcteliumC, adminSrv, nil, nil, corev1.User_Spec_HUMAN, corev1.Session_Status_CLIENTLESS)
+	assert.Nil(t, err)
+
+	spcName := utilrand.GetRandomStringCanonical(8)
+	spc, err := srv.CreateSpace(usr.Ctx(), &cordiumv1.Space{
+		Metadata: &metav1.Metadata{
+			Name: spcName,
+		},
+		Spec: &cordiumv1.Space_Spec{},
+	})
+	assert.Nil(t, err, "%+v", err)
+	assert.Equal(t, cordiumv1.Space_Status_USER, spc.Status.Type)
+
+	for _, ref := range []*metav1.ObjectReference{
+		{Uid: spc.Metadata.Uid},
+		{Name: spc.Metadata.Name},
+		{Name: spcName},
+		umetav1.GetObjectReference(spc),
+	} {
+		res, err := srv.getMemberSpaceFromSpaceRef(usr.Ctx(), ref)
+		assert.Nil(t, err, "%+v", err)
+		assert.Equal(t, spc.Metadata.Uid, res.Metadata.Uid)
+	}
+
+	tmplList, err := srv.ListTemplate(usr.Ctx(), &cordiumv1.ListTemplateOptions{
+		SpaceRef: &metav1.ObjectReference{Uid: spc.Metadata.Uid},
+	})
+	assert.Nil(t, err, "%+v", err)
+	assert.Equal(t, 1, len(tmplList.Items))
+
+	for _, ref := range []*metav1.ObjectReference{
+		{Uid: spc.Metadata.Uid},
+		{Name: spc.Metadata.Name},
+	} {
+		_, err := srv.getMemberSpaceFromSpaceRef(usrOther.Ctx(), ref)
+		assert.NotNil(t, err)
+		assert.True(t, grpcerr.IsUnauthorized(err), "%+v", err)
+	}
+
+	for _, ref := range []*metav1.ObjectReference{
+		nil,
+		{},
+		{Uid: "invalid"},
+		{Name: spc.Metadata.Name, Uid: vutils.UUIDv4()},
+	} {
+		_, err := srv.getMemberSpaceFromSpaceRef(usr.Ctx(), ref)
+		assert.NotNil(t, err)
+		assert.True(t, grpcerr.IsInvalidArg(err), "%+v", err)
 	}
 }
