@@ -27,7 +27,6 @@ import (
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
-	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/octelium/octelium/pkg/grpcerr"
 	"go.uber.org/zap"
 	"k8s.io/client-go/kubernetes"
@@ -254,11 +253,19 @@ func (c *watcher) doHandleStalledState(ctx context.Context, ws *cordiumv1.Worksp
 }
 
 func (c *watcher) doHandleStalledStateInitializingOrStopping(ctx context.Context, ws *cordiumv1.Workspace) error {
-	if err := c.doSetState(ctx, ws, cordiumv1.Workspace_Status_STOPPED); err != nil {
+
+	cur, err := c.octeliumC.CordiumC().GetWorkspace(ctx, &rmetav1.GetOptions{
+		Uid: ws.Metadata.Uid,
+	})
+	if err != nil {
 		if grpcerr.IsNotFound(err) {
 			return nil
 		}
 		return err
+	}
+
+	if !isSameState(cur, ws) {
+		return nil
 	}
 
 	if ws.Status.SessionRef != nil {
@@ -271,6 +278,10 @@ func (c *watcher) doHandleStalledStateInitializingOrStopping(ctx context.Context
 		}
 	}
 	if err := wscontroller.DoDeleteWorkspaceOwner(ctx, ws, c.k8sC); err != nil {
+		return err
+	}
+
+	if err := c.doSetState(ctx, ws, cordiumv1.Workspace_Status_STOPPED); err != nil {
 		return err
 	}
 
@@ -335,36 +346,49 @@ func (c *watcher) doSetState(ctx context.Context, ws *cordiumv1.Workspace, state
 	zap.L().Debug("Setting the state of the Workspace",
 		zap.String("name", ws.Metadata.Name),
 		zap.String("state", state.String()))
-	ws, err := c.octeliumC.CordiumC().GetWorkspace(ctx, &rmetav1.GetOptions{
-		Uid: ws.Metadata.Uid,
+
+	return wscontroller.UpdateWorkspace(ctx, c.octeliumC, ws.Metadata.Uid, func(cur *cordiumv1.Workspace) bool {
+		if !isSameState(cur, ws) {
+			return false
+		}
+
+		wscontroller.SetWorkspaceState(cur, state)
+
+		switch state {
+		case cordiumv1.Workspace_Status_STOPPING_REQUEST:
+			cur.Status.StoppingReason = cordiumv1.Workspace_Status_STOPPING_REASON_CLUSTER
+		case cordiumv1.Workspace_Status_STOPPED:
+			cur.Status.Failure = getStalledStateFailure(ws)
+			if cur.Status.StoppingReason == cordiumv1.Workspace_Status_STOPPING_REASON_UNSET {
+				cur.Status.StoppingReason = cordiumv1.Workspace_Status_STOPPING_REASON_ERROR
+			}
+
+			if run := ucordiumv1.ToWorkspace(cur).GetCurrentRun(); run != nil {
+				run.Failure = cur.Status.Failure
+			}
+		}
+
+		return true
 	})
-	if err != nil {
-		return err
-	}
+}
 
-	if ws.Status.State == state {
-		return nil
-	}
+func isSameState(a, b *cordiumv1.Workspace) bool {
+	return a.Status.State == b.Status.State &&
+		a.Status.GetRun().GetId() == b.Status.GetRun().GetId()
+}
 
-	ws.Status.LastState = ws.Status.State
-	ws.Status.State = state
-	ws.Status.LastStateSetAt = ws.Status.CurrentStateSetAt
-	ws.Status.CurrentStateSetAt = pbutils.Now()
-
-	if state == cordiumv1.Workspace_Status_STOPPING_REQUEST {
-		ws.Status.StoppingReason = cordiumv1.Workspace_Status_STOPPING_REASON_CLUSTER
-	}
-
-	if _, err := c.octeliumC.CordiumC().UpdateWorkspace(ctx, ws); err != nil {
-		if grpcerr.IsNotFound(err) {
-			return nil
+func getStalledStateFailure(ws *cordiumv1.Workspace) *cordiumv1.Workspace_Status_Failure {
+	if ucordiumv1.ToWorkspace(ws).IsStopping() {
+		return &cordiumv1.Workspace_Status_Failure{
+			Type: &cordiumv1.Workspace_Status_Failure_StoppageTimeoutExceeded_{
+				StoppageTimeoutExceeded: &cordiumv1.Workspace_Status_Failure_StoppageTimeoutExceeded{},
+			},
 		}
-		if grpcerr.IsResourceChanged(err) {
-			time.Sleep(200 * time.Millisecond)
-			return c.doSetState(ctx, ws, state)
-		}
-		return err
 	}
 
-	return nil
+	return &cordiumv1.Workspace_Status_Failure{
+		Type: &cordiumv1.Workspace_Status_Failure_StartupTimeoutExceeded_{
+			StartupTimeoutExceeded: &cordiumv1.Workspace_Status_Failure_StartupTimeoutExceeded{},
+		},
+	}
 }

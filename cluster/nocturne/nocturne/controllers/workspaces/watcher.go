@@ -525,7 +525,7 @@ func (c *statusWatcher) doUpdateStatusOnce(ctx context.Context, st cordiumv1.Wor
 	zap.L().Debug("status watcher setting state", zap.String("name", c.name),
 		zap.String("state", st.String()))
 
-	setWorkspaceState(ws, state)
+	SetWorkspaceState(ws, state)
 
 	switch state {
 	case cordiumv1.Workspace_Status_RUNNING:
@@ -713,7 +713,7 @@ func (c *statusWatcher) onInitFailure(ctx context.Context, initErr error) {
 				return false
 			}
 
-			setWorkspaceState(ws, cordiumv1.Workspace_Status_STOPPING_REQUEST)
+			SetWorkspaceState(ws, cordiumv1.Workspace_Status_STOPPING_REQUEST)
 			ws.Status.StoppingReason = cordiumv1.Workspace_Status_STOPPING_REASON_ERROR
 			return true
 		})

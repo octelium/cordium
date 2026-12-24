@@ -33,6 +33,7 @@ import (
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
+	"github.com/octelium/octelium/pkg/grpcerr"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/stretchr/testify/assert"
 )
@@ -103,4 +104,136 @@ func TestServer(t *testing.T) {
 	assert.NotEqual(t, ws2.Metadata.ResourceVersion, ws1.Metadata.ResourceVersion)
 
 	assert.Equal(t, cordiumv1.Workspace_Status_STOPPING_REQUEST, ws2.Status.State)
+}
+
+func TestStalledState(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tst, err := otests.Initialize(nil)
+	assert.Nil(t, err, "%+v", err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	fakeC := tst.C
+
+	adminSrv := admin.NewServer(&admin.Opts{
+		OcteliumC:  fakeC.OcteliumC,
+		IsEmbedded: true,
+	})
+
+	regionRef := &metav1.ObjectReference{
+		Name: utilrand.GetRandomStringCanonical(8),
+		Uid:  vutils.UUIDv4(),
+	}
+
+	watcher := newWatcher(fakeC.OcteliumC, fakeC.K8sC, regionRef, nil)
+
+	cc, err := fakeC.OcteliumC.CordiumV1Utils().GetClusterConfig(ctx)
+	assert.Nil(t, err)
+
+	for _, tt := range []struct {
+		name           string
+		state          cordiumv1.Workspace_Status_State
+		since          time.Duration
+		stoppingReason cordiumv1.Workspace_Status_StoppingReason
+
+		isChanged bool
+		isStopped bool
+
+		expectedStoppingReason cordiumv1.Workspace_Status_StoppingReason
+	}{
+		{
+			name:                   "a stale init request is stopped",
+			state:                  cordiumv1.Workspace_Status_INIT_REQUEST,
+			since:                  6 * time.Minute,
+			isStopped:              true,
+			expectedStoppingReason: cordiumv1.Workspace_Status_STOPPING_REASON_ERROR,
+		},
+		{
+			name:                   "a stale stopping request is stopped",
+			state:                  cordiumv1.Workspace_Status_STOPPING_REQUEST,
+			since:                  121 * time.Minute,
+			stoppingReason:         cordiumv1.Workspace_Status_STOPPING_REASON_API,
+			isStopped:              true,
+			expectedStoppingReason: cordiumv1.Workspace_Status_STOPPING_REASON_API,
+		},
+		{
+			name:  "a recent init request is retained",
+			state: cordiumv1.Workspace_Status_INIT_REQUEST,
+			since: 1 * time.Minute,
+		},
+		{
+			name:      "a Workspace that changed in the meantime is retained",
+			state:     cordiumv1.Workspace_Status_INIT_REQUEST,
+			since:     6 * time.Minute,
+			isChanged: true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			usr, err := tstuser.NewUserWithType(fakeC.OcteliumC, adminSrv, nil, nil, corev1.User_Spec_HUMAN, corev1.Session_Status_CLIENT)
+			assert.Nil(t, err)
+
+			ws, err := fakeC.OcteliumC.CordiumC().CreateWorkspace(ctx, &cordiumv1.Workspace{
+				Metadata: &metav1.Metadata{
+					Name: fmt.Sprintf("ws-%s", utilrand.GetRandomStringCanonical(6)),
+				},
+				Spec: &cordiumv1.Workspace_Spec{},
+				Status: &cordiumv1.Workspace_Status{
+					UserRef:           umetav1.GetObjectReference(usr.Usr),
+					SessionRef:        umetav1.GetObjectReference(usr.Session),
+					State:             tt.state,
+					CurrentStateSetAt: pbutils.Timestamp(time.Now().Add(-tt.since)),
+					StoppingReason:    tt.stoppingReason,
+					RegionRef:         regionRef,
+					Hostname:          "ws.example.com",
+					Run: &cordiumv1.Workspace_Status_Run{
+						Id: utilrand.GetRandomStringCanonical(6),
+					},
+				},
+			})
+			assert.Nil(t, err)
+
+			if tt.isChanged {
+				cur := pbutils.Clone(ws).(*cordiumv1.Workspace)
+				cur.Status.State = cordiumv1.Workspace_Status_INITIALIZING
+				_, err = fakeC.OcteliumC.CordiumC().UpdateWorkspace(ctx, cur)
+				assert.Nil(t, err)
+			}
+
+			err = watcher.doHandleStalledState(ctx, ws, cc)
+			assert.Nil(t, err, "%+v", err)
+
+			cur, err := fakeC.OcteliumC.CordiumC().GetWorkspace(ctx, &rmetav1.GetOptions{Uid: ws.Metadata.Uid})
+			assert.Nil(t, err)
+
+			_, sessErr := fakeC.OcteliumC.CoreC().GetSession(ctx, &rmetav1.GetOptions{Uid: usr.Session.Metadata.Uid})
+
+			if !tt.isStopped {
+				assert.NotEqual(t, cordiumv1.Workspace_Status_STOPPED, cur.Status.State)
+				assert.NotNil(t, cur.Status.SessionRef)
+				assert.Nil(t, cur.Status.Failure)
+				assert.Nil(t, sessErr)
+				return
+			}
+
+			assert.Equal(t, cordiumv1.Workspace_Status_STOPPED, cur.Status.State)
+			assert.Equal(t, tt.state, cur.Status.LastState)
+			assert.Equal(t, tt.expectedStoppingReason, cur.Status.StoppingReason)
+			assert.Nil(t, cur.Status.RegionRef)
+			assert.Equal(t, regionRef.Uid, cur.Status.LastRegionRef.GetUid())
+			assert.Nil(t, cur.Status.SessionRef)
+			assert.Empty(t, cur.Status.Hostname)
+			assert.True(t, cur.Status.LastStoppedAt.IsValid())
+			assert.True(t, cur.Status.Run.StoppedAt.IsValid())
+			assert.True(t, pbutils.IsEqual(cur.Status.Failure, cur.Status.Run.Failure))
+			if tt.state == cordiumv1.Workspace_Status_INIT_REQUEST {
+				assert.NotNil(t, cur.Status.Failure.GetStartupTimeoutExceeded())
+			} else {
+				assert.NotNil(t, cur.Status.Failure.GetStoppageTimeoutExceeded())
+			}
+			assert.NotNil(t, sessErr)
+			assert.True(t, grpcerr.IsNotFound(sessErr))
+		})
+	}
 }

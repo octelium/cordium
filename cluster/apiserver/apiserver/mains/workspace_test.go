@@ -19,6 +19,7 @@ package mains
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"context"
 
@@ -1052,4 +1053,78 @@ func TestStartStopWorkspaceConflict(t *testing.T) {
 	ws, err = srv.GetWorkspace(usr.Ctx(), &metav1.GetOptions{Uid: ws.Metadata.Uid})
 	assert.Nil(t, err)
 	assert.Equal(t, cordiumv1.Workspace_Status_STOPPING_REQUEST, ws.Status.State)
+}
+
+func TestWorkspaceStateTransition(t *testing.T) {
+	ctx := context.Background()
+
+	tst, err := otests.Initialize(nil)
+	assert.Nil(t, err, "%+v", err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	fakeC := tst.C
+	tstAllowAllOwnSpace(t, fakeC.OcteliumC)
+
+	srv, err := NewServer(ctx, fakeC.OcteliumC)
+	assert.Nil(t, err)
+
+	adminSrv := admin.NewServer(&admin.Opts{
+		OcteliumC:  fakeC.OcteliumC,
+		IsEmbedded: true,
+	})
+
+	usr, err := tstuser.NewUserWithType(fakeC.OcteliumC, adminSrv, nil, nil, corev1.User_Spec_HUMAN, corev1.Session_Status_CLIENTLESS)
+	assert.Nil(t, err)
+
+	ws, err := srv.CreateWorkspace(usr.Ctx(), &cordiumv1.Workspace{
+		Metadata: &metav1.Metadata{},
+		Spec:     &cordiumv1.Workspace_Spec{},
+		Status:   &cordiumv1.Workspace_Status{},
+	})
+	assert.Nil(t, err, "%+v", err)
+
+	failure := &cordiumv1.Workspace_Status_Failure{
+		Type: &cordiumv1.Workspace_Status_Failure_StartupUnknown_{
+			StartupUnknown: &cordiumv1.Workspace_Status_Failure_StartupUnknown{},
+		},
+	}
+	ws.Status.Failure = failure
+	ws.Status.Run = &cordiumv1.Workspace_Status_Run{
+		Id:      utilrand.GetRandomStringCanonical(6),
+		Failure: failure,
+	}
+	ws, err = fakeC.OcteliumC.CordiumC().UpdateWorkspace(ctx, ws)
+	assert.Nil(t, err)
+
+	_, err = srv.StartWorkspace(usr.Ctx(), &cordiumv1.StartWorkspaceRequest{
+		WorkspaceRef: umetav1.GetObjectReference(ws),
+	})
+	assert.Nil(t, err, "%+v", err)
+
+	ws, err = srv.GetWorkspace(usr.Ctx(), &metav1.GetOptions{Uid: ws.Metadata.Uid})
+	assert.Nil(t, err)
+	assert.Equal(t, cordiumv1.Workspace_Status_INIT_REQUEST, ws.Status.State)
+	assert.Equal(t, cordiumv1.Workspace_Status_STOPPED, ws.Status.LastState)
+	assert.Nil(t, ws.Status.Failure)
+	assert.Nil(t, ws.Status.Run.Failure)
+	assert.True(t, pbutils.IsEqual(failure, ws.Status.LastRuns[0].Failure))
+
+	runningAt := pbutils.Timestamp(time.Now().Add(-3 * time.Hour))
+	ws.Status.State = cordiumv1.Workspace_Status_RUNNING
+	ws.Status.CurrentStateSetAt = runningAt
+	ws, err = fakeC.OcteliumC.CordiumC().UpdateWorkspace(ctx, ws)
+	assert.Nil(t, err)
+
+	_, err = srv.StopWorkspace(usr.Ctx(), &cordiumv1.StopWorkspaceRequest{
+		WorkspaceRef: umetav1.GetObjectReference(ws),
+	})
+	assert.Nil(t, err, "%+v", err)
+
+	ws, err = srv.GetWorkspace(usr.Ctx(), &metav1.GetOptions{Uid: ws.Metadata.Uid})
+	assert.Nil(t, err)
+	assert.Equal(t, cordiumv1.Workspace_Status_STOPPING_REQUEST, ws.Status.State)
+	assert.Equal(t, cordiumv1.Workspace_Status_RUNNING, ws.Status.LastState)
+	assert.True(t, pbutils.IsEqual(runningAt, ws.Status.LastStateSetAt))
+	assert.True(t, ws.Status.CurrentStateSetAt.AsTime().After(time.Now().Add(-1*time.Minute)))
 }

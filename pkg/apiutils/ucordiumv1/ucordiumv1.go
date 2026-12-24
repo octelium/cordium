@@ -19,6 +19,7 @@ package ucordiumv1
 import (
 	"github.com/octelium/octelium/apis/main/cordiumv1"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
+	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/pkg/errors"
 	"google.golang.org/protobuf/proto"
 )
@@ -230,6 +231,13 @@ func (w *Workspace) IsPreRunning() bool {
 	default:
 		return false
 	}
+}
+
+func (w *Workspace) SetState(state cordiumv1.Workspace_Status_State) {
+	w.Status.LastState = w.Status.State
+	w.Status.State = state
+	w.Status.LastStateSetAt = w.Status.CurrentStateSetAt
+	w.Status.CurrentStateSetAt = pbutils.Now()
 }
 
 func (w *Workspace) IsActive() bool {

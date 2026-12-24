@@ -18,9 +18,36 @@ package ucordiumv1
 
 import (
 	"testing"
+	"time"
 
 	"github.com/octelium/octelium/apis/main/cordiumv1"
+	"github.com/octelium/octelium/pkg/common/pbutils"
 )
+
+func TestSetState(t *testing.T) {
+	setAt := pbutils.Timestamp(time.Now().Add(-time.Hour))
+	ws := ToWorkspace(&cordiumv1.Workspace{
+		Status: &cordiumv1.Workspace_Status{
+			State:             cordiumv1.Workspace_Status_RUNNING,
+			CurrentStateSetAt: setAt,
+		},
+	})
+
+	ws.SetState(cordiumv1.Workspace_Status_STOPPING_REQUEST)
+
+	if ws.Status.State != cordiumv1.Workspace_Status_STOPPING_REQUEST {
+		t.Errorf("got state %s", ws.Status.State)
+	}
+	if ws.Status.LastState != cordiumv1.Workspace_Status_RUNNING {
+		t.Errorf("got last state %s", ws.Status.LastState)
+	}
+	if !pbutils.IsEqual(setAt, ws.Status.LastStateSetAt) {
+		t.Errorf("got lastStateSetAt %v, want %v", ws.Status.LastStateSetAt, setAt)
+	}
+	if !ws.Status.CurrentStateSetAt.AsTime().After(setAt.AsTime()) {
+		t.Errorf("got currentStateSetAt %v", ws.Status.CurrentStateSetAt)
+	}
+}
 
 func TestWorkspaceStates(t *testing.T) {
 	type res struct {

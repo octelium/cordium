@@ -176,7 +176,7 @@ func (s *Server) doStopBuildWorkspace(ctx context.Context, tmpl *cordiumv1.Templ
 			return nil
 		}
 
-		ws.Status.State = cordiumv1.Workspace_Status_STOPPING_REQUEST
+		ucordiumv1.ToWorkspace(ws).SetState(cordiumv1.Workspace_Status_STOPPING_REQUEST)
 		ws.Status.StoppingReason = cordiumv1.Workspace_Status_STOPPING_REASON_API
 
 		if _, err := s.octeliumC.CordiumC().UpdateWorkspace(ctx, ws); err != nil {

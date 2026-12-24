@@ -669,9 +669,9 @@ func (s *Server) doStartWorkspace(ctx context.Context, i *userctx.UserCtx,
 
 	nowRFC3339 := pbutils.Now()
 
-	ws.Status.State = cordiumv1.Workspace_Status_INIT_REQUEST
-	ws.Status.CurrentStateSetAt = nowRFC3339
+	ucordiumv1.ToWorkspace(ws).SetState(cordiumv1.Workspace_Status_INIT_REQUEST)
 	ws.Status.LastInitializedAt = ws.Status.CurrentStateSetAt
+	ws.Status.Failure = nil
 
 	ws.Status.LastStoppingReason = ws.Status.StoppingReason
 	ws.Status.StoppingReason = cordiumv1.Workspace_Status_STOPPING_REASON_UNSET
@@ -803,7 +803,7 @@ func (s *Server) doStopWorkspace(ctx context.Context, i *userctx.UserCtx, req *c
 		return nil
 	}
 
-	ws.Status.State = cordiumv1.Workspace_Status_STOPPING_REQUEST
+	ucordiumv1.ToWorkspace(ws).SetState(cordiumv1.Workspace_Status_STOPPING_REQUEST)
 	ws.Status.StoppingReason = cordiumv1.Workspace_Status_STOPPING_REASON_API
 
 	_, err = s.octeliumC.CordiumC().UpdateWorkspace(ctx, ws)

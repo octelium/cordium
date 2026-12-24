@@ -33,7 +33,6 @@ import (
 	"github.com/octelium/octelium/cluster/common/celengine"
 	"github.com/octelium/octelium/cluster/common/jwkctl"
 	"github.com/octelium/octelium/cluster/common/k8sutils"
-	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/octelium/octelium/pkg/grpcerr"
 	"github.com/octelium/octelium/pkg/utils/ldflags"
 	"github.com/pkg/errors"
@@ -328,7 +327,7 @@ func (c *Controller) stopWorkspace(ctx context.Context, ws *cordiumv1.Workspace)
 				return false
 			}
 
-			setWorkspaceState(cur, cordiumv1.Workspace_Status_STOPPED)
+			SetWorkspaceState(cur, cordiumv1.Workspace_Status_STOPPED)
 			return true
 		}); err != nil {
 			return err
@@ -375,11 +374,8 @@ func getVolumeMountFailure(err *wsutils.VolumeMountError) *cordiumv1.Workspace_S
 	}
 }
 
-func setWorkspaceState(ws *cordiumv1.Workspace, state cordiumv1.Workspace_Status_State) {
-	ws.Status.LastState = ws.Status.State
-	ws.Status.State = state
-	ws.Status.LastStateSetAt = ws.Status.CurrentStateSetAt
-	ws.Status.CurrentStateSetAt = pbutils.Now()
+func SetWorkspaceState(ws *cordiumv1.Workspace, state cordiumv1.Workspace_Status_State) {
+	ucordiumv1.ToWorkspace(ws).SetState(state)
 
 	if state != cordiumv1.Workspace_Status_STOPPED {
 		return
@@ -400,9 +396,14 @@ func setWorkspaceState(ws *cordiumv1.Workspace, state cordiumv1.Workspace_Status
 
 func (c *Controller) updateWorkspace(ctx context.Context,
 	uid string, fn func(ws *cordiumv1.Workspace) bool) error {
+	return UpdateWorkspace(ctx, c.octeliumC, uid, fn)
+}
+
+func UpdateWorkspace(ctx context.Context, octeliumC octeliumc.ClientInterface,
+	uid string, fn func(ws *cordiumv1.Workspace) bool) error {
 
 	for i := 0; i < maxUpdateStatusAttempts; i++ {
-		ws, err := c.octeliumC.CordiumC().GetWorkspace(ctx, &rmetav1.GetOptions{Uid: uid})
+		ws, err := octeliumC.CordiumC().GetWorkspace(ctx, &rmetav1.GetOptions{Uid: uid})
 		if err != nil {
 			if grpcerr.IsNotFound(err) {
 				return nil
@@ -414,7 +415,7 @@ func (c *Controller) updateWorkspace(ctx context.Context,
 			return nil
 		}
 
-		_, err = c.octeliumC.CordiumC().UpdateWorkspace(ctx, ws)
+		_, err = octeliumC.CordiumC().UpdateWorkspace(ctx, ws)
 		if err == nil || grpcerr.IsNotFound(err) {
 			return nil
 		}
@@ -449,7 +450,7 @@ func (c *Controller) setWorkspaceStartFailure(ctx context.Context,
 			sessionRef = cur.Status.SessionRef
 		}
 
-		setWorkspaceState(cur, cordiumv1.Workspace_Status_STOPPED)
+		SetWorkspaceState(cur, cordiumv1.Workspace_Status_STOPPED)
 		cur.Status.Failure = failure
 		cur.Status.StoppingReason = cordiumv1.Workspace_Status_STOPPING_REASON_ERROR
 
