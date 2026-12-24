@@ -244,9 +244,19 @@ func (s *Server) doSyncState() error {
 			}
 
 			zap.L().Debug("Syncing state from the Workspace agent", zap.String("state", msg.State.String()))
-			s.setStatus(msg.State)
+			s.setWorkspaceState(msg.State)
 		}
 	}
+}
+
+func (s *Server) setWorkspaceState(st cordiumv1.Workspace_Status_State) {
+	if st == cordiumv1.Workspace_Status_RUNNING && s.getFailure() != nil {
+		zap.L().Debug("Clearing the failure since the Workspace is now running",
+			zap.Any("failure", s.getFailure()))
+		s.setFailure(nil)
+	}
+
+	s.setStatus(st)
 }
 
 func getCommand(ctx context.Context, name string, args ...string) *exec.Cmd {

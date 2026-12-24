@@ -440,10 +440,6 @@ func (t *task) run(parentCtx context.Context) error {
 				zap.L().Warn("Background task exited with error",
 					zap.String("name", t.name),
 					zap.Error(err))
-
-				if t.shouldAbortOnFailure() {
-					t.publishFailure(err)
-				}
 			}
 		}()
 

@@ -213,3 +213,27 @@ func TestListenState(t *testing.T) {
 	}, strm.states)
 	assert.Equal(t, 0, len(srv.statusSubscribersMap.subscribersMap))
 }
+
+func TestSetWorkspaceState(t *testing.T) {
+	failure := &cordiumv1.Workspace_Status_Failure{
+		Type: &cordiumv1.Workspace_Status_Failure_ImagePull_{
+			ImagePull: &cordiumv1.Workspace_Status_Failure_ImagePull{},
+		},
+	}
+
+	srv := &Server{}
+
+	for _, tc := range []struct {
+		state     cordiumv1.Workspace_Status_State
+		isCleared bool
+	}{
+		{cordiumv1.Workspace_Status_PREPARING, false},
+		{cordiumv1.Workspace_Status_RUNNING, true},
+		{cordiumv1.Workspace_Status_STOPPING, false},
+	} {
+		srv.setFailure(failure)
+		srv.setWorkspaceState(tc.state)
+		assert.Equal(t, tc.state, srv.getStatus())
+		assert.Equal(t, tc.isCleared, srv.getFailure() == nil)
+	}
+}

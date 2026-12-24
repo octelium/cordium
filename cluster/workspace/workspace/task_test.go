@@ -365,3 +365,60 @@ wait`,
 	}
 	assert.False(t, isRunning())
 }
+
+func TestTaskBackgroundFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		isBackground bool
+	}{
+		{
+			name:         "background",
+			isBackground: true,
+		},
+		{
+			name: "foreground",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tm := newTestTaskManager()
+
+			sub := tm.eventPublisher.subscribe()
+			defer tm.eventPublisher.unsubscribe(sub.id)
+
+			tsk, err := tm.newTask(&cordiumv1.Workspace_Spec_Runtime_Task{
+				Name:         "failing",
+				Run:          "exit 9",
+				Type:         cordiumv1.Workspace_Spec_Runtime_Task_POST_START,
+				IsBackground: tc.isBackground,
+				OnFailure:    cordiumv1.Workspace_Spec_Runtime_Task_ON_FAILURE_ABORT,
+			})
+			assert.Nil(t, err)
+
+			err = tsk.run(context.Background())
+			assert.Equal(t, tc.isBackground, err == nil)
+
+			for range 50 {
+				if tm.runningTasksLen() == 0 {
+					break
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			assert.Equal(t, 0, tm.runningTasksLen())
+			time.Sleep(200 * time.Millisecond)
+
+			var failure *cordiumv1.Workspace_Status_Failure
+			for range len(sub.resp) {
+				if event := <-sub.resp; event.GetFailure() != nil {
+					failure = event.GetFailure()
+				}
+			}
+
+			if tc.isBackground {
+				assert.Nil(t, failure)
+			} else {
+				assert.Equal(t, "failing", failure.GetTask().GetName())
+				assert.Equal(t, int32(9), failure.GetTask().GetExitCode())
+			}
+		})
+	}
+}
