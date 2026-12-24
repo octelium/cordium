@@ -173,7 +173,7 @@ func NewServer(ctx context.Context) (*Server, error) {
 		wsAgentExitCh:     make(chan error, 10),
 		initializationCh:  make(chan error, 10),
 		healthCheckCh:     make(chan error, 10),
-		buildDir:          "/octelium/build",
+		buildDir:          defaultBuildDir,
 		// envFilePath:      "/home/octelium/octelium-env",
 		buildContextDir: ".",
 		eventPublisher: &eventPublisher{

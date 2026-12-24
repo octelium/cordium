@@ -23,6 +23,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/octelium/octelium/apis/cluster/ccordiumv1"
+	"github.com/octelium/octelium/apis/main/cordiumv1"
+	"github.com/octelium/octelium/apis/main/metav1"
+	"github.com/octelium/octelium/pkg/utils/ldflags"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -220,5 +224,101 @@ func TestGetDownloadContainerfileArgs(t *testing.T) {
 	} {
 		_, err := getDownloadContainerfileArgs(arg, "/octelium/build/Dockerfile")
 		assert.NotNil(t, err, arg)
+	}
+}
+
+func TestPrepareImageFromClonedRepository(t *testing.T) {
+	oldTestMode := ldflags.TestMode
+	t.Cleanup(func() { ldflags.TestMode = oldTestMode })
+	ldflags.TestMode = "true"
+
+	for _, tc := range []struct {
+		name          string
+		workspaceFile string
+		isErr         bool
+	}{
+		{
+			name: "a devcontainer in another directory",
+			workspaceFile: `
+spec:
+  image:
+    repository:
+      devcontainer:
+        dirPath: dev
+`,
+		},
+		{
+			name: "a devcontainer that does not exist",
+			workspaceFile: `
+spec:
+  image:
+    repository:
+      devcontainer:
+        dirPath: invalid
+`,
+			isErr: true,
+		},
+		{
+			name: "no devcontainer directory",
+			workspaceFile: `
+spec:
+  image:
+    repository: {}
+`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buildDir := t.TempDir()
+			for name, content := range map[string]string{
+				".cordium/workspace.yaml": tc.workspaceFile,
+				"dev/devcontainer.json":   `{"image": "ubuntu"}`,
+			} {
+				err := os.MkdirAll(path.Dir(path.Join(buildDir, name)), 0755)
+				assert.Nil(t, err)
+				err = os.WriteFile(path.Join(buildDir, name), []byte(content), 0644)
+				assert.Nil(t, err)
+			}
+
+			repository := &cordiumv1.Workspace_Spec_Repository{
+				Url: "https://localhost:1/repo",
+			}
+			ws := &cordiumv1.Workspace{
+				Metadata: &metav1.Metadata{},
+				Spec: &cordiumv1.Workspace_Spec{
+					Repository: repository,
+				},
+				Status: &cordiumv1.Workspace_Status{
+					SpaceRef: &metav1.ObjectReference{},
+				},
+			}
+			srv := &Server{
+				buildDir:        buildDir,
+				buildContextDir: ".",
+				isFreshRun:      true,
+				spec:            ws.Spec,
+				initReq: &ccordiumv1.InitializeRequest{
+					Workspace: ws,
+					Template: &cordiumv1.Template{
+						Metadata: &metav1.Metadata{},
+						Spec:     &cordiumv1.Template_Spec{},
+						Status:   &cordiumv1.Template_Status{},
+					},
+					Space: &cordiumv1.Space{
+						Metadata: &metav1.Metadata{},
+						Spec:     &cordiumv1.Space_Spec{},
+						Status:   &cordiumv1.Space_Status{},
+					},
+				},
+			}
+
+			err := srv.prepareImageFromClonedRepository(context.Background())
+			if tc.isErr {
+				assert.NotNil(t, err)
+			} else {
+				assert.Nil(t, err, "%+v", err)
+			}
+			assert.NotNil(t, srv.spec.Image.GetRepository())
+			assert.Equal(t, buildDir, srv.buildDir)
+		})
 	}
 }

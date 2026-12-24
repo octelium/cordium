@@ -85,7 +85,10 @@ func (s *Server) prepareAndBuildImage(ctx context.Context) error {
 	return doFn()
 }
 
-const maxContainerfileSize = 1024 * 1024
+const (
+	defaultBuildDir      = "/octelium/build"
+	maxContainerfileSize = 1024 * 1024
+)
 
 func (s *Server) prepareImageContainerfile(ctx context.Context) error {
 
@@ -234,46 +237,51 @@ func (s *Server) prepareImageFromRepository(ctx context.Context) error {
 
 	s.buildDir = "/octelium/workspace/repo"
 
-	spec := func() *cordiumv1.Workspace_Spec_Image_Repository {
+	return s.prepareImageFromClonedRepository(ctx)
+}
 
-		if s.spec.Image != nil {
-			return s.spec.Image.GetRepository()
-		}
-		return nil
-	}()
+func (s *Server) prepareImageFromRepositorySpec(ctx context.Context,
+	spec *cordiumv1.Workspace_Spec_Image_Repository) (bool, error) {
 
-	if spec != nil {
-		switch spec.Type.(type) {
-		case *cordiumv1.Workspace_Spec_Image_Repository_Devcontainer_:
-			if spec.GetDevcontainer().DirPath != "" {
-				var dirPath string
-				var filePath string
+	switch spec.GetType().(type) {
+	case *cordiumv1.Workspace_Spec_Image_Repository_Devcontainer_:
+		if spec.GetDevcontainer().DirPath != "" {
+			var dirPath string
+			var filePath string
 
-				if spec.GetDevcontainer().DirPath == "." {
-					dirPath = s.buildDir
-					filePath = path.Join(dirPath, ".devcontainer.json")
-				} else {
-					dirPath = path.Join(s.buildDir, spec.GetDevcontainer().DirPath)
-					filePath = path.Join(dirPath, "devcontainer.json")
-				}
-
-				zap.L().Debug("Building image from Template's devcontainer",
-					zap.String("dir", dirPath), zap.String("devcontainer.json", filePath))
-
-				return s.prepareImageFromDevcontainer(ctx, dirPath, filePath)
+			if spec.GetDevcontainer().DirPath == "." {
+				dirPath = s.buildDir
+				filePath = path.Join(dirPath, ".devcontainer.json")
+			} else {
+				dirPath = path.Join(s.buildDir, spec.GetDevcontainer().DirPath)
+				filePath = path.Join(dirPath, "devcontainer.json")
 			}
 
-		case *cordiumv1.Workspace_Spec_Image_Repository_Dockerfile_:
-			contextPath := "."
-			filePath := spec.GetDockerfile().Path
-			if spec.GetDockerfile().Context != "" {
-				contextPath = spec.GetDockerfile().Context
-			}
+			zap.L().Debug("Building image from Template's devcontainer",
+				zap.String("dir", dirPath), zap.String("devcontainer.json", filePath))
 
-			zap.L().Debug("Building image from Template's Dockerfile")
-
-			return s.buildImage(ctx, s.buildDir, filePath, contextPath, nil)
+			return true, s.prepareImageFromDevcontainer(ctx, dirPath, filePath)
 		}
+
+	case *cordiumv1.Workspace_Spec_Image_Repository_Dockerfile_:
+		contextPath := "."
+		filePath := spec.GetDockerfile().Path
+		if spec.GetDockerfile().Context != "" {
+			contextPath = spec.GetDockerfile().Context
+		}
+
+		zap.L().Debug("Building image from Template's Dockerfile")
+
+		return true, s.buildImage(ctx, s.buildDir, filePath, contextPath, nil)
+	}
+
+	return false, nil
+}
+
+func (s *Server) prepareImageFromClonedRepository(ctx context.Context) error {
+
+	if isDone, err := s.prepareImageFromRepositorySpec(ctx, s.spec.GetImage().GetRepository()); isDone {
+		return err
 	}
 
 	if ws, err := wsutils.LoadWorkspaceFile(ctx, &wsutils.LoadWorkspaceFileRequest{
@@ -308,12 +316,12 @@ func (s *Server) prepareImageFromRepository(ctx context.Context) error {
 			case *cordiumv1.Workspace_Spec_Image_Dockerfile_:
 				return s.prepareImageContainerfile(ctx)
 			case *cordiumv1.Workspace_Spec_Image_Git_:
+				s.buildDir = defaultBuildDir
 				return s.prepareImageFromGit(ctx)
 			case *cordiumv1.Workspace_Spec_Image_Repository_:
-				if s.spec.Repository != nil {
-					return s.prepareImageFromRepository(ctx)
+				if isDone, err := s.prepareImageFromRepositorySpec(ctx, s.spec.Image.GetRepository()); isDone {
+					return err
 				}
-
 			}
 		}
 	}
