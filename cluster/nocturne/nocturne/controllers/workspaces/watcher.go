@@ -119,7 +119,15 @@ func (c *statusWatcher) run() {
 	go c.startSupervise()
 }
 
+func (c *statusWatcher) doRecover() {
+	if err := recover(); err != nil {
+		zap.L().Error("Workspace watcher panic", zap.String("name", c.name),
+			zap.Any("err", err), zap.Stack("stack"))
+	}
+}
+
 func (c *statusWatcher) startSupervise() {
+	defer c.doRecover()
 	defer func() {
 		if c.ctl.ctxMain.Err() != nil {
 			c.detach()
@@ -160,6 +168,18 @@ func (c *statusWatcher) setHealthCheckErr() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.healthCheckErr = true
+}
+
+func (c *statusWatcher) setSupClient(wssupC *suputils.WorkspaceSupClient) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.wssupC = wssupC
+}
+
+func (c *statusWatcher) getSupClient() *suputils.WorkspaceSupClient {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.wssupC
 }
 
 func (c *statusWatcher) doGetWorkspaceK8sSvcAddr(ctx context.Context) (string, error) {
@@ -203,7 +223,7 @@ func (c *statusWatcher) waitUntilWorkspaceSupInitialized(ctx context.Context) er
 		if err != nil {
 			return err
 		}
-		c.wssupC = wssupC
+		c.setSupClient(wssupC)
 		return nil
 	}
 	zap.L().Debug("Starting waitUntilWorkspaceSupInitialized", zap.String("name", c.name))
@@ -227,7 +247,7 @@ func (c *statusWatcher) waitUntilWorkspaceSupInitialized(ctx context.Context) er
 			return err
 		}
 		if resp.Status == grpc_health_v1.HealthCheckResponse_SERVING {
-			c.wssupC = wssupC
+			c.setSupClient(wssupC)
 			return nil
 		}
 
@@ -397,8 +417,8 @@ func (c *statusWatcher) doClose(isDetach bool) error {
 	}
 
 	c.cancelFn()
-	if c.wssupC != nil {
-		c.wssupC.Close()
+	if wssupC := c.getSupClient(); wssupC != nil {
+		wssupC.Close()
 	}
 
 	zap.L().Debug("Status watcher is now closed", zap.String("name", c.name))
@@ -566,6 +586,7 @@ func (c *statusWatcher) handleStatus(ctx context.Context, st cordiumv1.Workspace
 }
 
 func (c *statusWatcher) cleanupStaleStoppingState(ctx context.Context) {
+	defer c.doRecover()
 
 	select {
 	case <-ctx.Done():
@@ -859,14 +880,25 @@ func (c *statusWatcher) onStopped(ctx context.Context) error {
 	zap.L().Debug("Starting onStopped", zap.String("name", c.name))
 	var failure *cordiumv1.Workspace_Status_Failure
 
-	if healthCheckErr {
+	wssupC := c.getSupClient()
+
+	switch {
+	case healthCheckErr:
 		failure = &cordiumv1.Workspace_Status_Failure{
 			Type: &cordiumv1.Workspace_Status_Failure_HealthCheck_{
 				HealthCheck: &cordiumv1.Workspace_Status_Failure_HealthCheck{},
 			},
 		}
-	} else {
-		failureResp, err := c.wssupC.C().GetFailure(ctx, &ccordiumv1.GetFailureRequest{})
+	case wssupC == nil:
+		zap.L().Warn("The watcher has never been connected to the Workspace supervisor. Setting failure to unknown",
+			zap.String("name", c.name))
+		failure = &cordiumv1.Workspace_Status_Failure{
+			Type: &cordiumv1.Workspace_Status_Failure_Unknown_{
+				Unknown: &cordiumv1.Workspace_Status_Failure_Unknown{},
+			},
+		}
+	default:
+		failureResp, err := wssupC.C().GetFailure(ctx, &ccordiumv1.GetFailureRequest{})
 		if err == nil {
 			failure = failureResp.Failure
 
@@ -879,7 +911,7 @@ func (c *statusWatcher) onStopped(ctx context.Context) error {
 			}
 		}
 
-		if _, err := c.wssupC.C().ShutdownAck(ctx, &ccordiumv1.ShutdownAckRequest{}); err != nil {
+		if _, err := wssupC.C().ShutdownAck(ctx, &ccordiumv1.ShutdownAckRequest{}); err != nil {
 			zap.L().Debug("Could not do shutdown ack", zap.Error(err))
 		}
 	}
@@ -1057,6 +1089,8 @@ func (c *statusWatcher) getUserSecretList(ctx context.Context, ws *cordiumv1.Wor
 }
 
 func (c *statusWatcher) startHealthCheckLoop(ctx context.Context) {
+	defer c.doRecover()
+
 	tickerCh := time.NewTicker(30 * time.Second)
 	maxErrs := 60
 	defer tickerCh.Stop()

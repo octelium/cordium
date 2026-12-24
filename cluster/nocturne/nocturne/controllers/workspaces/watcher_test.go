@@ -683,3 +683,66 @@ func TestOnStoppedFailure(t *testing.T) {
 
 	ctl.WaitUntilAllWatchersClosed()
 }
+
+func TestForceOnStopUnreachable(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tst, err := otests.Initialize(nil)
+	assert.Nil(t, err, "%+v", err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	fakeC := tst.C
+
+	adminSrv := admin.NewServer(&admin.Opts{
+		OcteliumC:  fakeC.OcteliumC,
+		IsEmbedded: true,
+	})
+
+	usr, err := tstuser.NewUserWithType(fakeC.OcteliumC, adminSrv, nil, nil, corev1.User_Spec_HUMAN, corev1.Session_Status_CLIENT)
+	assert.Nil(t, err)
+
+	regionRef := &metav1.ObjectReference{
+		Name: utilrand.GetRandomStringCanonical(8),
+		Uid:  vutils.UUIDv4(),
+	}
+
+	ctl := newTestController(ctx, t, fakeC, regionRef)
+
+	ws, err := fakeC.OcteliumC.CordiumC().CreateWorkspace(ctx, &cordiumv1.Workspace{
+		Metadata: &metav1.Metadata{
+			Name: fmt.Sprintf("ws-%s", utilrand.GetRandomStringCanonical(6)),
+		},
+		Spec: &cordiumv1.Workspace_Spec{},
+		Status: &cordiumv1.Workspace_Status{
+			State:      cordiumv1.Workspace_Status_STOPPING_REQUEST,
+			UserRef:    umetav1.GetObjectReference(usr.Usr),
+			SessionRef: umetav1.GetObjectReference(usr.Session),
+			RegionRef:  regionRef,
+		},
+	})
+	assert.Nil(t, err)
+
+	wtchr, err := ctl.setWatcher(ws, false)
+	assert.Nil(t, err)
+
+	err = wtchr.forceOnStop(ctx)
+	assert.Nil(t, err, "%+v", err)
+
+	wsCur, err := fakeC.OcteliumC.CordiumC().GetWorkspace(ctx, &rmetav1.GetOptions{Uid: ws.Metadata.Uid})
+	assert.Nil(t, err)
+	assert.Equal(t, cordiumv1.Workspace_Status_STOPPED, wsCur.Status.State)
+	assert.NotNil(t, wsCur.Status.Failure.GetUnknown())
+
+	_, err = fakeC.OcteliumC.CoreC().GetSession(ctx, &rmetav1.GetOptions{
+		Uid: usr.Session.Metadata.Uid,
+	})
+	assert.NotNil(t, err)
+	assert.True(t, grpcerr.IsNotFound(err))
+
+	err = wtchr.close()
+	assert.Nil(t, err)
+
+	ctl.WaitUntilAllWatchersClosed()
+}

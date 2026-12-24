@@ -353,6 +353,7 @@ func (c *Controller) stopWorkspace(ctx context.Context, ws *cordiumv1.Workspace)
 
 		if watcher := c.getWatcher(ws.Metadata.Uid); watcher != nil {
 			go func() {
+				defer watcher.doRecover()
 				if err := watcher.forceOnStop(context.Background()); err != nil {
 					zap.L().Error("Could not force Stop", zap.Error(err))
 				}
