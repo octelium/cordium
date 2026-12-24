@@ -292,13 +292,12 @@ func TestResumeWorkspace(t *testing.T) {
 	ctl.WaitUntilAllWatchersClosed()
 }
 
-func startUnavailableSupervisor(t *testing.T) {
+func startTestSupervisor(t *testing.T, srv ccordiumv1.WorkspaceSupervisorServiceServer) {
 	lis, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", suputils.GetWorkspaceSupPort()))
 	assert.Nil(t, err)
 
 	grpcSrv := grpc.NewServer()
-	ccordiumv1.RegisterWorkspaceSupervisorServiceServer(grpcSrv,
-		&ccordiumv1.UnimplementedWorkspaceSupervisorServiceServer{})
+	ccordiumv1.RegisterWorkspaceSupervisorServiceServer(grpcSrv, srv)
 	go grpcSrv.Serve(lis)
 	t.Cleanup(grpcSrv.Stop)
 }
@@ -314,7 +313,7 @@ func TestStopWorkspaceStaleObject(t *testing.T) {
 	})
 	fakeC := tst.C
 
-	startUnavailableSupervisor(t)
+	startTestSupervisor(t, &ccordiumv1.UnimplementedWorkspaceSupervisorServiceServer{})
 
 	regionRef := &metav1.ObjectReference{
 		Name: utilrand.GetRandomStringCanonical(8),

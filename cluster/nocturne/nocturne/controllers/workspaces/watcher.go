@@ -28,11 +28,13 @@ import (
 	"github.com/octelium/cordium/cluster/common/ourscsrv"
 	"github.com/octelium/cordium/cluster/common/ovutils"
 	"github.com/octelium/cordium/cluster/common/suputils"
+	"github.com/octelium/cordium/cluster/common/wsutils"
 	"github.com/octelium/cordium/pkg/apiutils/ucordiumv1"
 	"github.com/octelium/octelium/apis/cluster/ccordiumv1"
 	"github.com/octelium/octelium/apis/main/cordiumv1"
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
+	"github.com/octelium/octelium/cluster/common/grpcutils"
 	"github.com/octelium/octelium/cluster/common/jwkctl"
 	"github.com/octelium/octelium/cluster/common/urscsrv"
 	"github.com/octelium/octelium/pkg/common/pbutils"
@@ -43,6 +45,7 @@ import (
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
 	k8smetav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -54,7 +57,13 @@ const (
 	supInitTimeout        = 5 * time.Minute
 	supInitTimeoutResumed = 15 * time.Minute
 
+	initTimeout = 15 * time.Minute
+
 	maxUpdateStatusAttempts = 10
+
+	maxRetryAttempts = 10
+	minRetryBackoff  = 200 * time.Millisecond
+	maxRetryBackoff  = 5 * time.Second
 )
 
 type statusWatcher struct {
@@ -82,8 +91,15 @@ type statusWatcher struct {
 
 	didOnStopping  bool
 	didOnStopped   bool
+	didStartInit   bool
 	didOnInit      bool
 	healthCheckErr bool
+
+	initMu sync.Mutex
+	stopMu sync.Mutex
+
+	failure           *cordiumv1.Workspace_Status_Failure
+	didResolveFailure bool
 }
 
 func newStatusWatcher(ctl *Controller, ws *cordiumv1.Workspace, isResumed bool) (*statusWatcher, error) {
@@ -119,10 +135,13 @@ func (c *statusWatcher) run() {
 	go c.startSupervise()
 }
 
-func (c *statusWatcher) doRecover() {
+func (c *statusWatcher) doRecover(fns ...func()) {
 	if err := recover(); err != nil {
 		zap.L().Error("Workspace watcher panic", zap.String("name", c.name),
 			zap.Any("err", err), zap.Stack("stack"))
+		for _, fn := range fns {
+			fn()
+		}
 	}
 }
 
@@ -430,23 +449,44 @@ func (c *statusWatcher) doClose(isDetach bool) error {
 	return nil
 }
 
-func (c *statusWatcher) doUpdateStatus(ctx context.Context, st cordiumv1.Workspace_Status_State) error {
-	for i := 0; i < maxUpdateStatusAttempts; i++ {
-		err := c.doUpdateStatusOnce(ctx, st)
-		if err == nil {
-			return nil
-		}
+func isPermanentErr(err error) bool {
+	if _, ok := err.(*wsutils.VolumeMountError); ok {
+		return true
+	}
 
-		if !grpcerr.IsResourceChanged(err) {
+	return grpcerr.IsNotFound(err) || grpcerr.IsInvalidArg(err) ||
+		grpcerr.IsPermissionDenied(err) || grpcerr.IsFailedPrecondition(err) ||
+		grpcerr.IsUnimplemented(err)
+}
+
+func (c *statusWatcher) doWithRetry(ctx context.Context, fn func(ctx context.Context) error) error {
+	backoff := minRetryBackoff
+
+	var err error
+	for i := range maxRetryAttempts {
+		if err = fn(ctx); err == nil || isPermanentErr(err) {
 			return err
 		}
 
-		zap.L().Debug("Could not update Workspace status due to resource change. Trying again...",
-			zap.String("name", c.name))
-		time.Sleep(200 * time.Millisecond)
+		zap.L().Debug("Workspace watcher operation failed. Trying again...",
+			zap.String("name", c.name), zap.Int("attempt", i+1), zap.Error(err))
+
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(backoff):
+		}
+
+		backoff = min(backoff*2, maxRetryBackoff)
 	}
 
-	return errors.Errorf("Could not update the Workspace status after too many attempts")
+	return err
+}
+
+func (c *statusWatcher) doUpdateStatus(ctx context.Context, st cordiumv1.Workspace_Status_State) error {
+	return c.doWithRetry(ctx, func(ctx context.Context) error {
+		return c.doUpdateStatusOnce(ctx, st)
+	})
 }
 
 func (c *statusWatcher) doUpdateStatusOnce(ctx context.Context, st cordiumv1.Workspace_Status_State) error {
@@ -540,8 +580,12 @@ func (c *statusWatcher) handleStatus(ctx context.Context, st cordiumv1.Workspace
 	switch st {
 
 	case cordiumv1.Workspace_Status_INITIALIZING:
-		if err := c.onReadyInit(ctx); err != nil {
-			return err
+		c.mu.Lock()
+		didStartInit := c.didStartInit
+		c.didStartInit = true
+		c.mu.Unlock()
+		if !didStartInit {
+			go c.startInit(ctx)
 		}
 
 	case cordiumv1.Workspace_Status_STOPPING:
@@ -557,7 +601,7 @@ func (c *statusWatcher) handleStatus(ctx context.Context, st cordiumv1.Workspace
 		defer c.close()
 
 		if err := c.onStopped(ctx); err != nil {
-			return err
+			zap.L().Error("Could not do onStopped", zap.String("name", c.name), zap.Error(err))
 		}
 
 	}
@@ -608,7 +652,80 @@ func (c *statusWatcher) forceOnStop(ctx context.Context) error {
 	return nil
 }
 
+func (c *statusWatcher) isStopping() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.isClosed || c.didOnStopping || c.didOnStopped
+}
+
+func (c *statusWatcher) startInit(ctx context.Context) {
+	defer c.doRecover(func() {
+		c.onInitFailure(c.ctx, errors.Errorf("Internal error"))
+	})
+
+	ctx, cancel := context.WithTimeout(ctx, initTimeout)
+	defer cancel()
+
+	backoff := minRetryBackoff
+
+	for {
+		err := c.onReadyInit(ctx)
+		if err == nil || c.ctx.Err() != nil || c.isStopping() {
+			return
+		}
+
+		zap.L().Warn("Could not initialize the Workspace",
+			zap.String("name", c.name), zap.Error(err))
+
+		if isPermanentErr(err) || ctx.Err() != nil {
+			c.onInitFailure(c.ctx, err)
+			return
+		}
+
+		select {
+		case <-ctx.Done():
+		case <-time.After(backoff):
+		}
+
+		backoff = min(backoff*2, maxRetryBackoff)
+	}
+}
+
+func (c *statusWatcher) onInitFailure(ctx context.Context, initErr error) {
+	failure := &cordiumv1.Workspace_Status_Failure{
+		Message: fmt.Sprintf("Could not initialize the Workspace: %s", status.Convert(initErr).Message()),
+		Type: &cordiumv1.Workspace_Status_Failure_StartupUnknown_{
+			StartupUnknown: &cordiumv1.Workspace_Status_Failure_StartupUnknown{},
+		},
+	}
+
+	if volErr, ok := initErr.(*wsutils.VolumeMountError); ok {
+		failure = getVolumeMountFailure(volErr)
+	}
+
+	c.mu.Lock()
+	c.failure = failure
+	c.mu.Unlock()
+
+	if err := c.doWithRetry(ctx, func(ctx context.Context) error {
+		return c.ctl.updateWorkspace(ctx, c.uid, func(ws *cordiumv1.Workspace) bool {
+			if ucordiumv1.ToWorkspace(ws).IsStoppingOrStopped() {
+				return false
+			}
+
+			setWorkspaceState(ws, cordiumv1.Workspace_Status_STOPPING_REQUEST)
+			ws.Status.StoppingReason = cordiumv1.Workspace_Status_STOPPING_REASON_ERROR
+			return true
+		})
+	}); err != nil {
+		zap.L().Error("Could not stop the Workspace after an initialization failure",
+			zap.String("name", c.name), zap.Error(err))
+	}
+}
+
 func (c *statusWatcher) onReadyInit(ctx context.Context) error {
+	c.initMu.Lock()
+	defer c.initMu.Unlock()
 
 	c.mu.RLock()
 	didOnInit := c.didOnInit
@@ -618,9 +735,6 @@ func (c *statusWatcher) onReadyInit(ctx context.Context) error {
 	}
 
 	zap.L().Debug("Starting onReadyInit", zap.String("name", c.name))
-	c.mu.Lock()
-	c.didOnInit = true
-	c.mu.Unlock()
 
 	ccc, err := c.octeliumC.CoreV1Utils().GetClusterConfig(ctx)
 	if err != nil {
@@ -633,11 +747,11 @@ func (c *statusWatcher) onReadyInit(ctx context.Context) error {
 	}
 
 	if ws.Status.SpaceRef == nil {
-		return errors.Errorf("A Workspace must belong to a Space")
+		return grpcutils.InvalidArg("A Workspace must belong to a Space")
 	}
 
 	if ws.Status.TemplateRef == nil {
-		return errors.Errorf("A Workspace must belong to a Template")
+		return grpcutils.InvalidArg("A Workspace must belong to a Template")
 	}
 
 	space, err := c.octeliumC.CordiumC().GetSpace(ctx, &rmetav1.GetOptions{
@@ -805,20 +919,13 @@ func (c *statusWatcher) onReadyInit(ctx context.Context) error {
 	}
 
 	zap.L().Debug("Sending an Initialize call", zap.String("name", c.name))
-	if err := func() error {
-		for i := 0; i < 3000; i++ {
-			err := c.doInitialize(ctx, initializeReq)
-			if err == nil {
-				return nil
-			}
-
-			zap.L().Warn("Could not do initialize api call. Trying again....", zap.Error(err))
-			time.Sleep(300 * time.Millisecond)
-		}
-		return errors.Errorf("Could not do initialize api call: %+v", err)
-	}(); err != nil {
+	if err := c.doInitialize(ctx, initializeReq); err != nil {
 		return err
 	}
+
+	c.mu.Lock()
+	c.didOnInit = true
+	c.mu.Unlock()
 
 	zap.L().Debug("Workspace successfully initialized", zap.String("name", c.name))
 	return nil
@@ -850,42 +957,92 @@ func (c *statusWatcher) doInitialize(ctx context.Context, req *ccordiumv1.Initia
 }
 
 func (c *statusWatcher) onStopped(ctx context.Context) error {
+	c.stopMu.Lock()
+	defer c.stopMu.Unlock()
+
 	c.mu.RLock()
 	didOnStopped := c.didOnStopped
-	healthCheckErr := c.healthCheckErr
 	c.mu.RUnlock()
 	if didOnStopped {
 		zap.L().Debug("Already did onStopped. Nothing to be done", zap.String("name", c.name))
 		return nil
 	}
+
+	zap.L().Debug("Starting onStopped", zap.String("name", c.name))
+
+	if !c.didResolveFailure {
+		c.resolveFailure(ctx)
+		c.didResolveFailure = true
+	}
+
+	var ret error
+	for _, fn := range []func(ctx context.Context) error{
+		c.deleteSession,
+		func(ctx context.Context) error {
+			return c.ctl.doOnDeleteK8s(ctx, c.ws)
+		},
+		c.setStoppedResult,
+	} {
+		if err := c.doWithRetry(ctx, fn); err != nil {
+			zap.L().Error("Could not do an onStopped step", zap.String("name", c.name), zap.Error(err))
+			ret = err
+		}
+	}
+	if ret != nil {
+		return ret
+	}
+
 	c.mu.Lock()
 	c.didOnStopped = true
 	c.mu.Unlock()
-	zap.L().Debug("Starting onStopped", zap.String("name", c.name))
-	var failure *cordiumv1.Workspace_Status_Failure
 
-	wssupC := c.getSupClient()
+	return nil
+}
+
+func (c *statusWatcher) resolveFailure(ctx context.Context) {
+	c.mu.RLock()
+	failure := c.failure
+	healthCheckErr := c.healthCheckErr
+	wssupC := c.wssupC
+	c.mu.RUnlock()
+
+	defer func() {
+		if failure != nil {
+			zap.L().Debug("Found failure", zap.Any("failure", failure), zap.String("name", c.name))
+		}
+
+		c.mu.Lock()
+		c.failure = failure
+		c.mu.Unlock()
+	}()
 
 	switch {
 	case healthCheckErr:
-		failure = &cordiumv1.Workspace_Status_Failure{
-			Type: &cordiumv1.Workspace_Status_Failure_HealthCheck_{
-				HealthCheck: &cordiumv1.Workspace_Status_Failure_HealthCheck{},
-			},
+		if failure == nil {
+			failure = &cordiumv1.Workspace_Status_Failure{
+				Type: &cordiumv1.Workspace_Status_Failure_HealthCheck_{
+					HealthCheck: &cordiumv1.Workspace_Status_Failure_HealthCheck{},
+				},
+			}
 		}
+		return
 	case wssupC == nil:
-		zap.L().Warn("The watcher has never been connected to the Workspace supervisor. Setting failure to unknown",
+		zap.L().Warn("The watcher has never been connected to the Workspace supervisor",
 			zap.String("name", c.name))
-		failure = &cordiumv1.Workspace_Status_Failure{
-			Type: &cordiumv1.Workspace_Status_Failure_Unknown_{
-				Unknown: &cordiumv1.Workspace_Status_Failure_Unknown{},
-			},
+		if failure == nil {
+			failure = &cordiumv1.Workspace_Status_Failure{
+				Type: &cordiumv1.Workspace_Status_Failure_Unknown_{
+					Unknown: &cordiumv1.Workspace_Status_Failure_Unknown{},
+				},
+			}
 		}
-	default:
+		return
+	}
+
+	if failure == nil {
 		failureResp, err := wssupC.C().GetFailure(ctx, &ccordiumv1.GetFailureRequest{})
 		if err == nil {
 			failure = failureResp.Failure
-
 		} else {
 			zap.L().Warn("Could not getFailure. Setting failure to unknown", zap.Error(err), zap.String("name", c.name))
 			failure = &cordiumv1.Workspace_Status_Failure{
@@ -894,28 +1051,37 @@ func (c *statusWatcher) onStopped(ctx context.Context) error {
 				},
 			}
 		}
-
-		if _, err := wssupC.C().ShutdownAck(ctx, &ccordiumv1.ShutdownAckRequest{}); err != nil {
-			zap.L().Debug("Could not do shutdown ack", zap.Error(err))
-		}
 	}
 
-	if failure != nil {
-		zap.L().Debug("Found failure", zap.Any("failure", failure), zap.String("name", c.name))
+	if _, err := wssupC.C().ShutdownAck(ctx, &ccordiumv1.ShutdownAckRequest{}); err != nil {
+		zap.L().Debug("Could not do shutdown ack", zap.Error(err))
 	}
+}
 
-	if sessRef := c.getSessionRef(ctx); sessRef != nil {
-		zap.L().Debug("Deleting the Workspace Session",
-			zap.String("name", c.name), zap.String("sessUID", sessRef.Uid))
-		_, err := c.octeliumC.CoreC().DeleteSession(ctx, &rmetav1.DeleteOptions{Uid: sessRef.Uid})
-		if err != nil && !grpcerr.IsNotFound(err) {
-			return err
-		}
-	}
-
-	if err := c.ctl.doOnDeleteK8s(ctx, c.ws); err != nil {
+func (c *statusWatcher) deleteSession(ctx context.Context) error {
+	sessRef, err := c.getSessionRef(ctx)
+	if err != nil {
 		return err
 	}
+
+	if sessRef == nil {
+		return nil
+	}
+
+	zap.L().Debug("Deleting the Workspace Session",
+		zap.String("name", c.name), zap.String("sessUID", sessRef.Uid))
+	_, err = c.octeliumC.CoreC().DeleteSession(ctx, &rmetav1.DeleteOptions{Uid: sessRef.Uid})
+	if err != nil && !grpcerr.IsNotFound(err) {
+		return err
+	}
+
+	return nil
+}
+
+func (c *statusWatcher) setStoppedResult(ctx context.Context) error {
+	c.mu.RLock()
+	failure := c.failure
+	c.mu.RUnlock()
 
 	if c.ws.Status.IsBuild {
 		zap.L().Debug("Workspace is a prebuild. Deleting it", zap.String("name", c.name))
@@ -1023,17 +1189,20 @@ func (c *statusWatcher) onStopped(ctx context.Context) error {
 	return nil
 }
 
-func (c *statusWatcher) getSessionRef(ctx context.Context) *metav1.ObjectReference {
+func (c *statusWatcher) getSessionRef(ctx context.Context) (*metav1.ObjectReference, error) {
 	if c.ws.Status.SessionRef != nil {
-		return c.ws.Status.SessionRef
+		return c.ws.Status.SessionRef, nil
 	}
 
 	ws, err := c.octeliumC.CordiumC().GetWorkspace(ctx, &rmetav1.GetOptions{Uid: c.uid})
 	if err != nil {
-		return nil
+		if grpcerr.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
 	}
 
-	return ws.Status.SessionRef
+	return ws.Status.SessionRef, nil
 }
 
 func (c *statusWatcher) doStopWorkspace(ctx context.Context) error {

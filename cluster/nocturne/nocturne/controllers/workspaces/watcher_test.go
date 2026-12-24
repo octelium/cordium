@@ -18,18 +18,23 @@ package controller
 
 import (
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"context"
 
 	snapshotclientfake "github.com/kubernetes-csi/external-snapshotter/client/v8/clientset/versioned/fake"
+	"github.com/octelium/cordium/cluster/common/octeliumc"
 	otests "github.com/octelium/cordium/cluster/common/tests"
 	"github.com/octelium/cordium/cluster/supervisor/supervisor"
 	wssrv "github.com/octelium/cordium/cluster/workspace/workspace"
+	"github.com/octelium/octelium/apis/cluster/ccordiumv1"
 	"github.com/octelium/octelium/apis/main/cordiumv1"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
+	"github.com/octelium/octelium/apis/rsc/rcordiumv1"
+	"github.com/octelium/octelium/apis/rsc/rcorev1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
 	"github.com/octelium/octelium/cluster/common/jwkctl"
@@ -40,6 +45,9 @@ import (
 	"github.com/octelium/octelium/pkg/grpcerr"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/stretchr/testify/assert"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestWatcher(t *testing.T) {
@@ -743,6 +751,271 @@ func TestForceOnStopUnreachable(t *testing.T) {
 
 	err = wtchr.close()
 	assert.Nil(t, err)
+
+	ctl.WaitUntilAllWatchersClosed()
+}
+
+type tstSupervisor struct {
+	ccordiumv1.UnimplementedWorkspaceSupervisorServiceServer
+	initializeN atomic.Int32
+	ackN        atomic.Int32
+}
+
+func (s *tstSupervisor) Initialize(ctx context.Context,
+	req *ccordiumv1.InitializeRequest) (*ccordiumv1.InitializeResponse, error) {
+	s.initializeN.Add(1)
+	return &ccordiumv1.InitializeResponse{}, nil
+}
+
+func (s *tstSupervisor) GetFailure(ctx context.Context,
+	req *ccordiumv1.GetFailureRequest) (*ccordiumv1.GetFailureResponse, error) {
+	return &ccordiumv1.GetFailureResponse{}, nil
+}
+
+func (s *tstSupervisor) ShutdownAck(ctx context.Context,
+	req *ccordiumv1.ShutdownAckRequest) (*ccordiumv1.ShutdownAckResponse, error) {
+	s.ackN.Add(1)
+	return &ccordiumv1.ShutdownAckResponse{}, nil
+}
+
+type tstFaultyClient struct {
+	octeliumc.ClientInterface
+	coreC    *tstFaultyCoreC
+	cordiumC *tstFaultyCordiumC
+}
+
+func (c *tstFaultyClient) CoreC() rcorev1.ResourceServiceClient {
+	return c.coreC
+}
+
+func (c *tstFaultyClient) CordiumC() rcordiumv1.ResourceServiceClient {
+	return c.cordiumC
+}
+
+type tstFaultyCoreC struct {
+	rcorev1.ResourceServiceClient
+	deleteSessionErrs atomic.Int32
+}
+
+func (c *tstFaultyCoreC) DeleteSession(ctx context.Context,
+	req *rmetav1.DeleteOptions, opts ...grpc.CallOption) (*rmetav1.OperationResult, error) {
+	if c.deleteSessionErrs.Add(-1) >= 0 {
+		return nil, status.Error(codes.Unavailable, "unavailable")
+	}
+	return c.ResourceServiceClient.DeleteSession(ctx, req, opts...)
+}
+
+type tstFaultyCordiumC struct {
+	rcordiumv1.ResourceServiceClient
+	getSpaceErrs        atomic.Int32
+	getSpacePanics      atomic.Int32
+	updateWorkspaceErrs atomic.Int32
+}
+
+func (c *tstFaultyCordiumC) GetSpace(ctx context.Context,
+	req *rmetav1.GetOptions, opts ...grpc.CallOption) (*cordiumv1.Space, error) {
+	if c.getSpacePanics.Add(-1) >= 0 {
+		panic("getSpace")
+	}
+	if c.getSpaceErrs.Add(-1) >= 0 {
+		return nil, status.Error(codes.Unavailable, "unavailable")
+	}
+	return c.ResourceServiceClient.GetSpace(ctx, req, opts...)
+}
+
+func (c *tstFaultyCordiumC) UpdateWorkspace(ctx context.Context,
+	req *cordiumv1.Workspace, opts ...grpc.CallOption) (*cordiumv1.Workspace, error) {
+	if c.updateWorkspaceErrs.Add(-1) >= 0 {
+		return nil, status.Error(codes.Unavailable, "unavailable")
+	}
+	return c.ResourceServiceClient.UpdateWorkspace(ctx, req, opts...)
+}
+
+func TestWatcherTransientErrors(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tst, err := otests.Initialize(nil)
+	assert.Nil(t, err, "%+v", err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	fakeC := tst.C
+
+	sup := &tstSupervisor{}
+	startTestSupervisor(t, sup)
+
+	adminSrv := admin.NewServer(&admin.Opts{
+		OcteliumC:  fakeC.OcteliumC,
+		IsEmbedded: true,
+	})
+
+	regionRef := &metav1.ObjectReference{
+		Name: utilrand.GetRandomStringCanonical(8),
+		Uid:  vutils.UUIDv4(),
+	}
+
+	ctl := newTestController(ctx, t, fakeC, regionRef)
+	coreC := &tstFaultyCoreC{ResourceServiceClient: fakeC.OcteliumC.CoreC()}
+	cordiumC := &tstFaultyCordiumC{ResourceServiceClient: fakeC.OcteliumC.CordiumC()}
+	ctl.octeliumC = &tstFaultyClient{
+		ClientInterface: fakeC.OcteliumC,
+		coreC:           coreC,
+		cordiumC:        cordiumC,
+	}
+
+	org, err := fakeC.OcteliumC.CordiumC().CreateSpace(ctx, &cordiumv1.Space{
+		Metadata: &metav1.Metadata{
+			Name: utilrand.GetRandomStringCanonical(8),
+		},
+		Spec: &cordiumv1.Space_Spec{},
+		Status: &cordiumv1.Space_Status{
+			Type: cordiumv1.Space_Status_ORGANIZATION,
+		},
+	})
+	assert.Nil(t, err)
+
+	newWatcher := func(t *testing.T, state cordiumv1.Workspace_Status_State) (*statusWatcher, *tstuser.User) {
+		usr, err := tstuser.NewUserWithType(fakeC.OcteliumC, adminSrv, nil, nil, corev1.User_Spec_HUMAN, corev1.Session_Status_CLIENT)
+		assert.Nil(t, err)
+
+		tmpl, err := fakeC.OcteliumC.CordiumC().CreateTemplate(ctx, &cordiumv1.Template{
+			Metadata: &metav1.Metadata{
+				Name: utilrand.GetRandomStringCanonical(8),
+			},
+			Spec: &cordiumv1.Template_Spec{},
+			Status: &cordiumv1.Template_Status{
+				SpaceRef:  umetav1.GetObjectReference(org),
+				BuildInfo: &cordiumv1.Template_Status_BuildInfo{},
+			},
+		})
+		assert.Nil(t, err)
+
+		ws, err := fakeC.OcteliumC.CordiumC().CreateWorkspace(ctx, &cordiumv1.Workspace{
+			Metadata: &metav1.Metadata{
+				Name: fmt.Sprintf("ws-%s", utilrand.GetRandomStringCanonical(6)),
+			},
+			Spec: &cordiumv1.Workspace_Spec{},
+			Status: &cordiumv1.Workspace_Status{
+				State:       state,
+				UserRef:     umetav1.GetObjectReference(usr.Usr),
+				SessionRef:  umetav1.GetObjectReference(usr.Session),
+				RegionRef:   regionRef,
+				SpaceRef:    umetav1.GetObjectReference(org),
+				TemplateRef: umetav1.GetObjectReference(tmpl),
+				Run: &cordiumv1.Workspace_Status_Run{
+					Id: utilrand.GetRandomStringCanonical(8),
+				},
+			},
+		})
+		assert.Nil(t, err)
+
+		wtchr, err := ctl.setWatcher(ws, false)
+		assert.Nil(t, err)
+
+		err = wtchr.waitUntilWorkspaceSupInitialized(ctx)
+		assert.Nil(t, err)
+
+		return wtchr, usr
+	}
+
+	getWorkspace := func(wtchr *statusWatcher) *cordiumv1.Workspace {
+		ret, err := fakeC.OcteliumC.CordiumC().GetWorkspace(ctx, &rmetav1.GetOptions{Uid: wtchr.uid})
+		assert.Nil(t, err)
+		return ret
+	}
+
+	t.Run("a transient error does not prevent STOPPED", func(t *testing.T) {
+		wtchr, usr := newWatcher(t, cordiumv1.Workspace_Status_RUNNING)
+		ackN := sup.ackN.Load()
+
+		err := wtchr.handleStatus(ctx, cordiumv1.Workspace_Status_STOPPING)
+		assert.Nil(t, err)
+
+		coreC.deleteSessionErrs.Store(1)
+		cordiumC.updateWorkspaceErrs.Store(1)
+
+		err = wtchr.handleStatus(ctx, cordiumv1.Workspace_Status_STOPPED)
+		assert.Nil(t, err, "%+v", err)
+
+		ws := getWorkspace(wtchr)
+		assert.Equal(t, cordiumv1.Workspace_Status_STOPPED, ws.Status.State)
+		assert.Nil(t, ws.Status.Failure)
+		assert.True(t, ws.Status.Run.StoppedAt.IsValid())
+		assert.Equal(t, ackN+1, sup.ackN.Load())
+
+		_, err = fakeC.OcteliumC.CoreC().GetSession(ctx, &rmetav1.GetOptions{
+			Uid: usr.Session.Metadata.Uid,
+		})
+		assert.NotNil(t, err)
+		assert.True(t, grpcerr.IsNotFound(err))
+		assert.True(t, wtchr._isClosed())
+	})
+
+	t.Run("a transient error does not prevent the initialization", func(t *testing.T) {
+		wtchr, _ := newWatcher(t, cordiumv1.Workspace_Status_INIT_REQUEST)
+		defer wtchr.detach()
+		initializeN := sup.initializeN.Load()
+
+		cordiumC.getSpaceErrs.Store(2)
+
+		err := wtchr.handleStatus(ctx, cordiumv1.Workspace_Status_INITIALIZING)
+		assert.Nil(t, err, "%+v", err)
+		err = wtchr.handleStatus(ctx, cordiumv1.Workspace_Status_INITIALIZING)
+		assert.Nil(t, err, "%+v", err)
+
+		assert.Eventually(t, func() bool {
+			return sup.initializeN.Load() == initializeN+1
+		}, 10*time.Second, 50*time.Millisecond)
+
+		time.Sleep(500 * time.Millisecond)
+		assert.Equal(t, initializeN+1, sup.initializeN.Load())
+		assert.Equal(t, cordiumv1.Workspace_Status_INITIALIZING, getWorkspace(wtchr).Status.State)
+	})
+
+	t.Run("a permanent error stops the Workspace with a failure", func(t *testing.T) {
+		wtchr, _ := newWatcher(t, cordiumv1.Workspace_Status_INIT_REQUEST)
+		initializeN := sup.initializeN.Load()
+
+		_, err := fakeC.OcteliumC.CordiumC().DeleteTemplate(ctx, &rmetav1.DeleteOptions{
+			Uid: wtchr.ws.Status.TemplateRef.Uid,
+		})
+		assert.Nil(t, err)
+
+		err = wtchr.handleStatus(ctx, cordiumv1.Workspace_Status_INITIALIZING)
+		assert.Nil(t, err, "%+v", err)
+
+		assert.Eventually(t, func() bool {
+			return getWorkspace(wtchr).Status.State == cordiumv1.Workspace_Status_STOPPING_REQUEST
+		}, 10*time.Second, 50*time.Millisecond)
+		assert.Equal(t, initializeN, sup.initializeN.Load())
+
+		err = wtchr.handleStatus(ctx, cordiumv1.Workspace_Status_STOPPING)
+		assert.Nil(t, err)
+		err = wtchr.handleStatus(ctx, cordiumv1.Workspace_Status_STOPPED)
+		assert.Nil(t, err)
+
+		ws := getWorkspace(wtchr)
+		assert.Equal(t, cordiumv1.Workspace_Status_STOPPED, ws.Status.State)
+		assert.Equal(t, cordiumv1.Workspace_Status_STOPPING_REASON_ERROR, ws.Status.StoppingReason)
+		assert.NotNil(t, ws.Status.Failure.GetStartupUnknown())
+		assert.NotEmpty(t, ws.Status.Failure.Message)
+		assert.True(t, pbutils.IsEqual(ws.Status.Failure, ws.Status.Run.Failure))
+	})
+
+	t.Run("a panic stops the Workspace", func(t *testing.T) {
+		wtchr, _ := newWatcher(t, cordiumv1.Workspace_Status_INIT_REQUEST)
+		defer wtchr.detach()
+
+		cordiumC.getSpacePanics.Store(1)
+
+		err := wtchr.handleStatus(ctx, cordiumv1.Workspace_Status_INITIALIZING)
+		assert.Nil(t, err, "%+v", err)
+
+		assert.Eventually(t, func() bool {
+			return getWorkspace(wtchr).Status.State == cordiumv1.Workspace_Status_STOPPING_REQUEST
+		}, 10*time.Second, 50*time.Millisecond)
+	})
 
 	ctl.WaitUntilAllWatchersClosed()
 }

@@ -221,14 +221,7 @@ func (c *Controller) startWorkspace(ctx context.Context, ws *cordiumv1.Workspace
 
 	if _, err := c.resolveVolumeMounts(ctx, ws); err != nil {
 		if volErr, ok := err.(*wsutils.VolumeMountError); ok {
-			return c.setWorkspaceStartFailure(ctx, ws, &cordiumv1.Workspace_Status_Failure{
-				Message: volErr.Error(),
-				Type: &cordiumv1.Workspace_Status_Failure_Volume_{
-					Volume: &cordiumv1.Workspace_Status_Failure_Volume{
-						Name: volErr.Volume,
-					},
-				},
-			})
+			return c.setWorkspaceStartFailure(ctx, ws, getVolumeMountFailure(volErr))
 		}
 		return err
 	}
@@ -369,6 +362,17 @@ func (c *Controller) stopWorkspace(ctx context.Context, ws *cordiumv1.Workspace)
 	}
 
 	return nil
+}
+
+func getVolumeMountFailure(err *wsutils.VolumeMountError) *cordiumv1.Workspace_Status_Failure {
+	return &cordiumv1.Workspace_Status_Failure{
+		Message: err.Error(),
+		Type: &cordiumv1.Workspace_Status_Failure_Volume_{
+			Volume: &cordiumv1.Workspace_Status_Failure_Volume{
+				Name: err.Volume,
+			},
+		},
+	}
 }
 
 func setWorkspaceState(ws *cordiumv1.Workspace, state cordiumv1.Workspace_Status_State) {
