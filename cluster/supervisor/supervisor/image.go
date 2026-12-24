@@ -24,6 +24,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/compose-spec/compose-go/v2/loader"
 	"github.com/compose-spec/compose-go/v2/types"
@@ -88,6 +89,7 @@ func (s *Server) prepareAndBuildImage(ctx context.Context) error {
 const (
 	defaultBuildDir      = "/octelium/build"
 	maxContainerfileSize = 1024 * 1024
+	imageBuildTimeout    = 60 * time.Minute
 )
 
 func (s *Server) prepareImageContainerfile(ctx context.Context) error {

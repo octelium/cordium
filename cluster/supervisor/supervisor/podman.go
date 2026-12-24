@@ -712,8 +712,24 @@ func (s *Server) copyToContainer(ctx context.Context) error {
 	return nil
 }
 
+func getImageBuildFailure(ctx context.Context) *cordiumv1.Workspace_Status_Failure {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return &cordiumv1.Workspace_Status_Failure{
+			Type: &cordiumv1.Workspace_Status_Failure_BuildTimeoutExceeded_{
+				BuildTimeoutExceeded: &cordiumv1.Workspace_Status_Failure_BuildTimeoutExceeded{},
+			},
+		}
+	}
+
+	return &cordiumv1.Workspace_Status_Failure{
+		Type: &cordiumv1.Workspace_Status_Failure_ImageBuild_{
+			ImageBuild: &cordiumv1.Workspace_Status_Failure_ImageBuild{},
+		},
+	}
+}
+
 func (s *Server) buildImage(ctx context.Context, workdir, dockerfilePath, contextDir string, args map[string]string) error {
-	ctx, cancelFn := context.WithTimeout(ctx, 10*time.Minute)
+	ctx, cancelFn := context.WithTimeout(ctx, imageBuildTimeout)
 	defer cancelFn()
 
 	paths, err := resolveBuildPaths(s.buildDir, workdir, dockerfilePath, contextDir)
@@ -768,11 +784,7 @@ func (s *Server) buildImage(ctx context.Context, workdir, dockerfilePath, contex
 	if err := cmd.Run(); err != nil {
 		zap.L().Error("Could not run podman build cmd",
 			zap.Strings("args", podmanRunArgs), zap.Error(err))
-		s.setFailure(&cordiumv1.Workspace_Status_Failure{
-			Type: &cordiumv1.Workspace_Status_Failure_ImageBuild_{
-				ImageBuild: &cordiumv1.Workspace_Status_Failure_ImageBuild{},
-			},
-		})
+		s.setFailure(getImageBuildFailure(ctx))
 		return err
 	}
 

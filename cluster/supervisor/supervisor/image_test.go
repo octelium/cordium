@@ -22,6 +22,7 @@ import (
 	"path"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/octelium/octelium/apis/cluster/ccordiumv1"
 	"github.com/octelium/octelium/apis/main/cordiumv1"
@@ -321,4 +322,19 @@ spec:
 			assert.Equal(t, buildDir, srv.buildDir)
 		})
 	}
+}
+
+func TestGetImageBuildFailure(t *testing.T) {
+	{
+		ctx, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
+		defer cancel()
+		<-ctx.Done()
+		assert.NotNil(t, getImageBuildFailure(ctx).GetBuildTimeoutExceeded())
+	}
+	{
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		assert.NotNil(t, getImageBuildFailure(ctx).GetImageBuild())
+	}
+	assert.NotNil(t, getImageBuildFailure(context.Background()).GetImageBuild())
 }
