@@ -38,9 +38,13 @@ import (
 	"go.uber.org/zap"
 )
 
-func (s *Server) execWorkspaceBinary() error {
+func (s *Server) execWorkspaceBinary(ctx context.Context) error {
 	if ldflags.IsTest() {
 		return nil
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	if err := s.createInitCgroup(context.Background()); err != nil {
@@ -605,6 +609,9 @@ func (s *Server) waitUntilContainerIsRunning(ctx context.Context) error {
 	}
 
 	for i := 0; i < 5000; i++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		isRunning, err := s.isContainerIsRunning(ctx)
 		if err != nil {
 			return errors.Errorf("Could not check if container is running: %+v", err)

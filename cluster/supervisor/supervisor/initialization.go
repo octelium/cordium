@@ -224,7 +224,7 @@ func (s *Server) doInitialize() error {
 	}
 
 	{
-		if err := s.execWorkspaceBinary(); err != nil {
+		if err := s.execWorkspaceBinary(ctx); err != nil {
 			return errors.Errorf("Could not execute the Workspace agent inside the Workspace: %+v", err)
 		}
 
@@ -269,7 +269,7 @@ func (s *Server) doInitialize() error {
 			break
 		}
 		zap.L().Error("Could not send prepare API call", zap.Error(err))
-		if i >= 29 {
+		if i >= 29 || ctx.Err() != nil {
 			return errors.Errorf("Could not send prepare call to Workspace: %+v", err)
 		}
 		time.Sleep(1 * time.Second)

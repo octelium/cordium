@@ -97,8 +97,11 @@ type Server struct {
 	runCmd *exec.Cmd
 
 	isShuttingDown bool
+	shutdownOnce   sync.Once
+	shutdownErr    error
 
 	isInitializeRequested bool
+	initializeDoneCh      chan struct{}
 
 	wsAgentExitCh     chan error
 	apiShutdownCh     chan struct{}
@@ -132,8 +135,9 @@ type Server struct {
 	persistentStateSource ccordiumv1.PersistentStateSource
 
 	failureWrp struct {
-		mu      sync.RWMutex
-		failure *cordiumv1.Workspace_Status_Failure
+		mu       sync.RWMutex
+		failure  *cordiumv1.Workspace_Status_Failure
+		isSealed bool
 	}
 
 	eventPublisher *eventPublisher
@@ -172,6 +176,7 @@ func NewServer(ctx context.Context) (*Server, error) {
 		shutdownAckCh:     make(chan struct{}, 10),
 		wsAgentExitCh:     make(chan error, 10),
 		initializationCh:  make(chan error, 10),
+		initializeDoneCh:  make(chan struct{}),
 		healthCheckCh:     make(chan error, 10),
 		buildDir:          defaultBuildDir,
 		// envFilePath:      "/home/octelium/octelium-env",
@@ -367,6 +372,8 @@ func (s *Server) waitForTermInner(ctx context.Context) error {
 		if err != nil {
 			zap.L().Debug("Workspace initialization err", zap.Error(err))
 		}
+	case <-s.ctxMain.Done():
+		zap.L().Debug("Shutdown has already started")
 	}
 
 	if err := s.doShutdown(); err != nil {

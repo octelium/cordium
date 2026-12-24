@@ -26,21 +26,22 @@ import (
 )
 
 func (s *Server) doShutdown() error {
-
-	s.mu.Lock()
-	if s.isShuttingDown {
+	s.shutdownOnce.Do(func() {
+		s.mu.Lock()
+		s.isShuttingDown = true
 		s.mu.Unlock()
-		return nil
-	}
 
-	s.isShuttingDown = true
-	s.mu.Unlock()
-	s.ctxMainCancel()
+		s.sealFailure()
+		s.ctxMainCancel()
 
-	if s.isInner || ldflags.IsTest() {
-		return s.doShutdownInner()
-	}
-	return s.doShutdownOuter()
+		if s.isInner || ldflags.IsTest() {
+			s.shutdownErr = s.doShutdownInner()
+			return
+		}
+		s.shutdownErr = s.doShutdownOuter()
+	})
+
+	return s.shutdownErr
 }
 
 func (s *Server) doShutdownOuter() error {
@@ -80,39 +81,20 @@ func (s *Server) doShutdownOuter() error {
 	return nil
 }
 
-func (s *Server) waitUntilRunningForShutdown(ctx context.Context) {
-	// This fn is to avoid shutting down while the status is still in STARTING_RUNTIME
-	// which can happen frequently for Build Workspaces that stops once initialization is complete
-	zap.L().Debug("Starting waitUntilRunningForShutdown")
-
-	switch s.getStatus() {
-	case cordiumv1.Workspace_Status_RUNNING,
-		cordiumv1.Workspace_Status_STOPPING_REQUEST,
-		cordiumv1.Workspace_Status_STOPPING:
+func (s *Server) waitUntilInitializeDone() {
+	s.mu.Lock()
+	isInitializeRequested := s.isInitializeRequested
+	s.mu.Unlock()
+	if !isInitializeRequested {
 		return
 	}
 
-	tickerCh := time.NewTicker(300 * time.Millisecond)
-	defer tickerCh.Stop()
+	zap.L().Debug("Waiting for the initialization to end before the shutdown")
 
-	timeoutCh := time.NewTimer(20 * time.Second)
-	defer timeoutCh.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-timeoutCh.C:
-			zap.L().Debug("Timeout exceeded. Exiting waitUntilRunningForShutdown")
-			return
-		case <-tickerCh.C:
-			st := s.getStatus()
-			if st == cordiumv1.Workspace_Status_RUNNING {
-				zap.L().Debug("Status is now RUNNING. Exiting wait loop")
-				return
-			}
-			zap.L().Debug("Status is still not RUNNING. ")
-		}
+	select {
+	case <-s.initializeDoneCh:
+	case <-time.After(20 * time.Second):
+		zap.L().Warn("Timeout exceeded waiting for the initialization to end. Proceeding...")
 	}
 }
 
@@ -121,10 +103,10 @@ func (s *Server) doShutdownInner() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Minute)
 	defer cancel()
 
-	s.waitUntilRunningForShutdown(ctx)
 	lastStatus := s.getStatus()
-	zap.L().Debug("Starting inner shutdown")
+	zap.L().Debug("Starting inner shutdown", zap.String("lastStatus", lastStatus.String()))
 	s.setStatus(cordiumv1.Workspace_Status_STOPPING)
+	s.waitUntilInitializeDone()
 
 	cmds := [][]string{
 		{"podman", "stop", "workspace", "-t", "60"},

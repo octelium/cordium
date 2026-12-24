@@ -67,8 +67,18 @@ func redactInitializeRequest(req *ccordiumv1.InitializeRequest) []zap.Field {
 func (s *Server) setFailure(failure *cordiumv1.Workspace_Status_Failure) {
 	s.failureWrp.mu.Lock()
 	defer s.failureWrp.mu.Unlock()
+	if s.failureWrp.isSealed {
+		zap.L().Debug("Shutdown has already started. Ignoring failure", zap.Any("failure", failure))
+		return
+	}
 	zap.L().Debug("Setting failure", zap.Any("failure", failure))
 	s.failureWrp.failure = failure
+}
+
+func (s *Server) sealFailure() {
+	s.failureWrp.mu.Lock()
+	defer s.failureWrp.mu.Unlock()
+	s.failureWrp.isSealed = true
 }
 
 func (s *Server) getFailure() *cordiumv1.Workspace_Status_Failure {
@@ -272,6 +282,11 @@ func (s *Server) setStatus(st cordiumv1.Workspace_Status_State) {
 	defer s.statusSubscribersMap.mu.Unlock()
 
 	s.status.mu.Lock()
+	if isStoppingState(s.status.status) && !isStoppingState(st) {
+		s.status.mu.Unlock()
+		zap.L().Debug("Shutdown has already started. Ignoring status", zap.String("status", st.String()))
+		return
+	}
 	zap.L().Debug("Setting status", zap.String("status", st.String()))
 	s.status.status = st
 	s.status.mu.Unlock()
@@ -282,6 +297,15 @@ func (s *Server) setStatus(st cordiumv1.Workspace_Status_State) {
 		default:
 			zap.L().Warn("Dropping status for a lagging subscriber", zap.String("subID", sub.id))
 		}
+	}
+}
+
+func isStoppingState(st cordiumv1.Workspace_Status_State) bool {
+	switch st {
+	case cordiumv1.Workspace_Status_STOPPING, cordiumv1.Workspace_Status_STOPPED:
+		return true
+	default:
+		return false
 	}
 }
 

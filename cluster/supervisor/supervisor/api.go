@@ -66,6 +66,11 @@ func (s *Server) Initialize(ctx context.Context, req *ccordiumv1.InitializeReque
 		zap.L().Debug("Initialize already requested. Nothing to be done...")
 		return &ccordiumv1.InitializeResponse{}, nil
 	}
+	if s.isShuttingDown {
+		s.mu.Unlock()
+		zap.L().Debug("Already shutting down. No need to initialize")
+		return &ccordiumv1.InitializeResponse{}, nil
+	}
 	s.isInitializeRequested = true
 	s.initReq = req
 	s.mu.Unlock()
@@ -76,6 +81,8 @@ func (s *Server) Initialize(ctx context.Context, req *ccordiumv1.InitializeReque
 }
 
 func (s *Server) initialize() {
+	defer close(s.initializeDoneCh)
+
 	err := s.doInitialize()
 	if err == nil {
 		zap.L().Debug("successfully done doInitialize")
