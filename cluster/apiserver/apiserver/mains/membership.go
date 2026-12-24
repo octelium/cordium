@@ -218,13 +218,16 @@ func (s *Server) UpdateMembership(ctx context.Context, req *cordiumv1.Membership
 		}
 	}
 
-	itm.Spec.Role = req.Spec.Role
-
-	if itm.Spec.Role == cordiumv1.Membership_Spec_OWNER {
+	if itm.Spec.Role == cordiumv1.Membership_Spec_OWNER ||
+		req.Spec.Role == cordiumv1.Membership_Spec_OWNER {
 		if err := commonw.CheckIsMemberOwner(ctx, s.octeliumC, itm.Status.SpaceRef); err != nil {
 			return nil, err
 		}
+	}
 
+	itm.Spec.Role = req.Spec.Role
+
+	if itm.Spec.Role == cordiumv1.Membership_Spec_OWNER {
 		canOwn, err := s.canOwnSpace(ctx, spc)
 		if err != nil {
 			return nil, err

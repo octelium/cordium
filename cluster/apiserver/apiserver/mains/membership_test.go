@@ -253,3 +253,85 @@ func TestCreateMembershipSpaceRef(t *testing.T) {
 		assert.Equal(t, org.Metadata.Uid, mem.Status.SpaceRef.Uid)
 	}
 }
+
+func TestUpdateMembershipOwner(t *testing.T) {
+
+	tst, err := otests.Initialize(nil)
+	assert.Nil(t, err, "%+v", err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	fakeC := tst.C
+	tstAllowAllOwnSpace(t, fakeC.OcteliumC)
+	srv, err := NewServer(context.Background(), fakeC.OcteliumC)
+	assert.Nil(t, err)
+	adminSrv := admin.NewServer(&admin.Opts{
+		OcteliumC:  fakeC.OcteliumC,
+		IsEmbedded: true,
+	})
+
+	newUser := func() *tstuser.User {
+		usr, err := tstuser.NewUserWithType(fakeC.OcteliumC, adminSrv, nil, nil, corev1.User_Spec_HUMAN, corev1.Session_Status_CLIENTLESS)
+		assert.Nil(t, err)
+		return usr
+	}
+
+	creator := newUser()
+	owner := newUser()
+	mbrAdmin := newUser()
+
+	org, err := srv.CreateSpace(creator.Ctx(), &cordiumv1.Space{
+		Metadata: &metav1.Metadata{
+			Name: fmt.Sprintf("%s.cordium", utilrand.GetRandomStringCanonical(8)),
+		},
+		Spec: &cordiumv1.Space_Spec{},
+	})
+	assert.Nil(t, err)
+
+	create := func(usr *tstuser.User, role cordiumv1.CreateMembershipRequest_Role) *cordiumv1.Membership {
+		mem, err := srv.CreateMembership(creator.Ctx(), &cordiumv1.CreateMembershipRequest{
+			SpaceRef: umetav1.GetObjectReference(org),
+			UserType: &cordiumv1.CreateMembershipRequest_UserRef{
+				UserRef: umetav1.GetObjectReference(usr.Usr),
+			},
+			Role: role,
+		})
+		assert.Nil(t, err, "%+v", err)
+		return mem
+	}
+
+	update := func(usr *tstuser.User, mem *cordiumv1.Membership,
+		role cordiumv1.Membership_Spec_Role) (*cordiumv1.Membership, error) {
+		mem = pbutils.Clone(mem).(*cordiumv1.Membership)
+		mem.Spec.Role = role
+		return srv.UpdateMembership(usr.Ctx(), mem)
+	}
+
+	memOwner := create(owner, cordiumv1.CreateMembershipRequest_OWNER)
+	memAdmin := create(mbrAdmin, cordiumv1.CreateMembershipRequest_ADMIN)
+
+	for _, role := range []cordiumv1.Membership_Spec_Role{
+		cordiumv1.Membership_Spec_USER,
+		cordiumv1.Membership_Spec_ADMIN,
+	} {
+		_, err = update(mbrAdmin, memOwner, role)
+		assert.NotNil(t, err)
+		assert.True(t, grpcerr.IsUnauthorized(err), "%+v", err)
+	}
+
+	_, err = update(mbrAdmin, memAdmin, cordiumv1.Membership_Spec_OWNER)
+	assert.NotNil(t, err)
+	assert.True(t, grpcerr.IsUnauthorized(err), "%+v", err)
+
+	memOwner, err = srv.GetMembership(creator.Ctx(), &metav1.GetOptions{Uid: memOwner.Metadata.Uid})
+	assert.Nil(t, err)
+	assert.Equal(t, cordiumv1.Membership_Spec_OWNER, memOwner.Spec.Role)
+
+	memOwner, err = update(creator, memOwner, cordiumv1.Membership_Spec_USER)
+	assert.Nil(t, err, "%+v", err)
+	assert.Equal(t, cordiumv1.Membership_Spec_USER, memOwner.Spec.Role)
+
+	memOwner, err = update(mbrAdmin, memOwner, cordiumv1.Membership_Spec_ADMIN)
+	assert.Nil(t, err, "%+v", err)
+	assert.Equal(t, cordiumv1.Membership_Spec_ADMIN, memOwner.Spec.Role)
+}
