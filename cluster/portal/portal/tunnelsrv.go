@@ -602,6 +602,13 @@ func (s *tunnelSrv) newProxy(wsCtx *tunCtx, port int) http.Handler {
 			outReq.Proto = "HTTP/1.1"
 			outReq.ProtoMajor = 1
 			outReq.ProtoMinor = 1
+
+			scrubOcteliumRequest(outReq)
+		},
+
+		ModifyResponse: func(resp *http.Response) error {
+			scrubOcteliumResponse(resp)
+			return nil
 		},
 
 		FlushInterval: time.Duration(100 * time.Millisecond),
@@ -638,6 +645,82 @@ func (s *tunnelSrv) newProxy(wsCtx *tunCtx, port int) http.Handler {
 	}
 
 	return ret
+}
+
+const octeliumHeaderPrefix = "x-octelium-"
+
+const octeliumCookiePrefix = "octelium_"
+
+func scrubOcteliumRequest(req *http.Request) {
+	if isAuthenticatedByBearer(req) {
+		req.Header.Del("Authorization")
+	}
+
+	for name := range req.Header {
+		if hasPrefixFold(name, octeliumHeaderPrefix) {
+			delete(req.Header, name)
+		}
+	}
+
+	var cookies []string
+	for _, val := range req.Header["Cookie"] {
+		if filtered := filterOcteliumCookies(val); filtered != "" {
+			cookies = append(cookies, filtered)
+		}
+	}
+
+	if len(cookies) == 0 {
+		req.Header.Del("Cookie")
+		return
+	}
+
+	req.Header["Cookie"] = cookies
+}
+
+func scrubOcteliumResponse(resp *http.Response) {
+	var cookies []string
+	for _, val := range resp.Header["Set-Cookie"] {
+		if !hasPrefixFold(strings.TrimLeft(val, "= \t"), octeliumCookiePrefix) {
+			cookies = append(cookies, val)
+		}
+	}
+
+	if len(cookies) == 0 {
+		resp.Header.Del("Set-Cookie")
+		return
+	}
+
+	resp.Header["Set-Cookie"] = cookies
+}
+
+func isAuthenticatedByBearer(req *http.Request) bool {
+	if !hasPrefixFold(req.Header.Get("Authorization"), "Bearer ") {
+		return false
+	}
+
+	if req.Header.Get("X-Octelium-Auth") != "" {
+		return false
+	}
+
+	cookie, err := req.Cookie("octelium_auth")
+	return err != nil || cookie.Value == ""
+}
+
+func filterOcteliumCookies(arg string) string {
+	var ret []string
+	for _, pair := range strings.Split(arg, ";") {
+		pair = strings.TrimSpace(pair)
+		if pair == "" || hasPrefixFold(pair, octeliumCookiePrefix) {
+			continue
+		}
+		ret = append(ret, pair)
+	}
+
+	return strings.Join(ret, "; ")
+}
+
+func hasPrefixFold(arg, prefix string) bool {
+	return len(arg) >= len(prefix) && strings.EqualFold(arg[:len(prefix)], prefix)
 }
 
 const bufferPoolSize = 32 * 1024

@@ -21,6 +21,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"reflect"
 	"strings"
 	"testing"
@@ -29,6 +30,7 @@ import (
 	"context"
 
 	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
 	workspacecommon "github.com/octelium/cordium/cluster/common"
 	"github.com/octelium/cordium/cluster/common/octeliumc"
 	"github.com/octelium/cordium/cluster/common/suputils"
@@ -403,4 +405,153 @@ func TestTunnelServer(t *testing.T) {
 	})
 
 	time.Sleep(2 * time.Second)
+}
+
+func newTestTunnelProxy(t *testing.T, upstream *httptest.Server) *httputil.ReverseProxy {
+	_, addr, err := net.ParseCIDR("10.100.100.2/32")
+	assert.Nil(t, err)
+
+	tundev, err := createNetstackTUN(addr)
+	assert.Nil(t, err)
+	t.Cleanup(func() {
+		tundev.Close()
+	})
+
+	proxy := (&tunnelSrv{}).newProxy(&tunCtx{tundev: tundev}, 8080).(*httputil.ReverseProxy)
+	proxy.Transport = &http.Transport{
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, upstream.Listener.Addr().String())
+		},
+	}
+
+	return proxy
+}
+
+func TestTunnelProxyScrubRequest(t *testing.T) {
+	var hdr http.Header
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hdr = r.Header.Clone()
+	}))
+	defer upstream.Close()
+
+	proxy := newTestTunnelProxy(t, upstream)
+
+	doReq := func(reqHdr http.Header) http.Header {
+		req := httptest.NewRequest("GET", "http://localhost/", nil)
+		req.Header = reqHdr
+		w := httptest.NewRecorder()
+		proxy.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusOK, w.Result().StatusCode)
+		return hdr
+	}
+
+	{
+		res := doReq(http.Header{
+			"Cookie":                 []string{"octelium_auth=access; app=1; octelium_rt=refresh", "Octelium_login_state=1", "other=a=b"},
+			"X-Octelium-Session-Uid": []string{"uid"},
+			"X-Octelium-Session-Ref": []string{"ref"},
+			"X-Octelium-Req-Path":    []string{"/"},
+			"Authorization":          []string{"Bearer app-token"},
+			"X-App":                  []string{"app"},
+		})
+
+		assert.Equal(t, []string{"app=1", "other=a=b"}, res["Cookie"])
+		assert.Equal(t, "Bearer app-token", res.Get("Authorization"))
+		assert.Equal(t, "app", res.Get("X-App"))
+		for name := range res {
+			assert.False(t, strings.HasPrefix(strings.ToLower(name), "x-octelium-"), name)
+		}
+	}
+
+	{
+		res := doReq(http.Header{
+			"X-Octelium-Auth":          []string{"access"},
+			"X-Octelium-Refresh-Token": []string{"refresh"},
+			"Authorization":            []string{"Bearer app-token"},
+		})
+
+		assert.Empty(t, res.Get("X-Octelium-Auth"))
+		assert.Empty(t, res.Get("X-Octelium-Refresh-Token"))
+		assert.Equal(t, "Bearer app-token", res.Get("Authorization"))
+	}
+
+	{
+		res := doReq(http.Header{
+			"Cookie":        []string{"octelium_auth=; octelium_rt=refresh"},
+			"Authorization": []string{"Bearer access"},
+		})
+
+		assert.NotContains(t, res, "Cookie")
+		assert.NotContains(t, res, "Authorization")
+	}
+
+	{
+		res := doReq(http.Header{
+			"Authorization": []string{"Basic YXBwOmFwcA=="},
+		})
+		assert.Equal(t, "Basic YXBwOmFwcA==", res.Get("Authorization"))
+	}
+}
+
+func TestTunnelProxyScrubResponse(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, val := range []string{
+			"octelium_auth=forged; Domain=example.com; Path=/",
+			"app=1; Path=/",
+			"Octelium_rt=forged; Domain=example.com",
+			" =octelium_auth=forged; Domain=example.com",
+			"other=octelium_auth",
+		} {
+			w.Header().Add("Set-Cookie", val)
+		}
+	}))
+	defer upstream.Close()
+
+	w := httptest.NewRecorder()
+	newTestTunnelProxy(t, upstream).ServeHTTP(w, httptest.NewRequest("GET", "http://localhost/", nil))
+	assert.Equal(t, []string{"app=1; Path=/", "other=octelium_auth"}, w.Result().Header["Set-Cookie"])
+}
+
+func TestTunnelProxyScrubUpgrade(t *testing.T) {
+	hdrCh := make(chan http.Header, 1)
+	upgrader := &websocket.Upgrader{}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hdrCh <- r.Header.Clone()
+
+		conn, err := upgrader.Upgrade(w, r, http.Header{
+			"Set-Cookie": []string{"octelium_auth=forged; Domain=example.com", "app=1"},
+		})
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		typ, msg, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		conn.WriteMessage(typ, msg)
+	}))
+	defer upstream.Close()
+
+	portal := httptest.NewServer(newTestTunnelProxy(t, upstream))
+	defer portal.Close()
+
+	conn, resp, err := websocket.DefaultDialer.Dial(strings.Replace(portal.URL, "http://", "ws://", 1), http.Header{
+		"Cookie":                 []string{"octelium_auth=access; app=1"},
+		"X-Octelium-Session-Uid": []string{"uid"},
+	})
+	assert.Nil(t, err, "%+v", err)
+	defer conn.Close()
+
+	hdr := <-hdrCh
+	assert.Equal(t, []string{"app=1"}, hdr["Cookie"])
+	assert.Empty(t, hdr.Get("X-Octelium-Session-Uid"))
+	assert.Equal(t, []string{"app=1"}, resp.Header["Set-Cookie"])
+
+	err = conn.WriteMessage(websocket.TextMessage, []byte("hello"))
+	assert.Nil(t, err)
+	_, msg, err := conn.ReadMessage()
+	assert.Nil(t, err)
+	assert.Equal(t, "hello", string(msg))
 }
