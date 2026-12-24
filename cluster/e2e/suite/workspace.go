@@ -182,7 +182,7 @@ func testWorkspaceAPI(t *testing.T, ch *harness.H) {
 			},
 		})
 		require.NotNil(t, err)
-		assert.True(t, grpcerr.IsInvalidArg(err))
+		assert.True(t, grpcerr.IsNotFound(err))
 
 		_, err = h.CordiumC().StartWorkspace(ctx, &cordiumv1.StartWorkspaceRequest{
 			WorkspaceRef: umetav1.GetObjectReference(ws),
@@ -193,6 +193,7 @@ func testWorkspaceAPI(t *testing.T, ch *harness.H) {
 			},
 		})
 		require.NotNil(t, err)
+		assert.True(t, grpcerr.IsNotFound(err))
 
 		assert.Equal(t, cordiumv1.Workspace_Status_STOPPED,
 			h.GetWorkspace(t, ws).Status.State)
