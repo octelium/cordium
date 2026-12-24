@@ -98,6 +98,10 @@ func Run(ctx context.Context) error {
 		return err
 	}
 
+	originMdlwr := &originMiddleware{
+		octeliumC: octeliumC,
+	}
+
 	recoveryOpts := []grpc_recovery.Option{
 		grpc_recovery.WithRecoveryHandler(func(p any) error {
 			zap.L().Error("Recovered from panic in gRPC handler",
@@ -119,9 +123,11 @@ func Run(ctx context.Context) error {
 		}),
 		grpc.ChainStreamInterceptor(
 			grpc_recovery.StreamServerInterceptor(recoveryOpts...),
+			originMdlwr.StreamServerInterceptor(),
 			mdlwr.StreamServerInterceptor()),
 		grpc.ChainUnaryInterceptor(
 			grpc_recovery.UnaryServerInterceptor(recoveryOpts...),
+			originMdlwr.UnaryServerInterceptor(),
 			mdlwr.UnaryServerInterceptor()),
 	)
 
