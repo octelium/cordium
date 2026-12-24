@@ -20,6 +20,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -31,14 +32,18 @@ import (
 )
 
 func parseFromStdin() (map[string]string, error) {
+	return parseAttributes(os.Stdin)
+}
+
+func parseAttributes(r io.Reader) (map[string]string, error) {
 	result := make(map[string]string)
-	scanner := bufio.NewScanner(os.Stdin)
+	scanner := bufio.NewScanner(r)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if len(line) > 0 {
-			tuple := strings.Split(line, "=")
-			if len(tuple) == 2 {
-				result[tuple[0]] = strings.TrimSpace(tuple[1])
+			key, value, ok := strings.Cut(line, "=")
+			if ok && !strings.HasSuffix(key, "[]") {
+				result[key] = strings.TrimSpace(value)
 			}
 		}
 	}
