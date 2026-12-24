@@ -47,6 +47,8 @@ const ns = workspacecommon.K8sNS
 
 const volumeSnapshotAPIGroup = "snapshot.storage.k8s.io"
 
+const pvcRunIDLabel = "octelium.com/workspace-run-id"
+
 func (c *Controller) doOnAdd(ctx context.Context, ws *cordiumv1.Workspace) error {
 
 	zap.S().Debugf("Creating Workspace deployment for: %s", ws.Metadata.Name)
@@ -549,6 +551,7 @@ func (c *Controller) setPersistentVolumeClaim(ctx context.Context, ws *cordiumv1
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      c.getPVCName(ws),
 			Namespace: ns,
+			Labels:    getPVCLabels(ws),
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
 
@@ -571,10 +574,55 @@ func (c *Controller) setPersistentVolumeClaim(ctx context.Context, ws *cordiumv1
 	}, metav1.CreateOptions{}); err != nil {
 		if !k8serr.IsAlreadyExists(err) {
 			return err
+		} else if ws.Spec.IsEphemeral {
+			return c.checkEphemeralPVC(ctx, ws)
 		} else {
 			zap.L().Debug("No need to recreate Workspace PVC. Already exists...",
 				zap.String("wsName", ws.Metadata.Name))
 		}
+	}
+
+	return nil
+}
+
+func getPVCLabels(ws *cordiumv1.Workspace) map[string]string {
+	ret := map[string]string{
+		"octelium.com/workspace-uid": ws.Metadata.Uid,
+	}
+	if runID := ws.Status.GetRun().GetId(); runID != "" {
+		ret[pvcRunIDLabel] = runID
+	}
+
+	return ret
+}
+
+func (c *Controller) checkEphemeralPVC(ctx context.Context, ws *cordiumv1.Workspace) error {
+	pvc, err := c.k8sC.CoreV1().PersistentVolumeClaims(ns).Get(ctx, c.getPVCName(ws), metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+
+	if pvc.DeletionTimestamp == nil {
+		if pvc.Labels[pvcRunIDLabel] == ws.Status.GetRun().GetId() {
+			return nil
+		}
+
+		zap.L().Debug("Deleting the PVC of the previous run of the ephemeral Workspace",
+			zap.String("wsName", ws.Metadata.Name))
+		if err := DeletePVC(ctx, ws, c.k8sC); err != nil {
+			return err
+		}
+	}
+
+	return errors.Errorf("The storage of the previous run of the Workspace is still being deleted")
+}
+
+func DeletePVC(ctx context.Context, ws *cordiumv1.Workspace, k8sC kubernetes.Interface) error {
+	zap.L().Debug("Removing PVC", zap.String("ws", ws.Metadata.Name))
+
+	if err := k8sC.CoreV1().PersistentVolumeClaims(ns).Delete(ctx,
+		getPVCNameByWorkspaceUID(ws.Metadata.Uid), metav1.DeleteOptions{}); err != nil && !k8serr.IsNotFound(err) {
+		return err
 	}
 
 	return nil

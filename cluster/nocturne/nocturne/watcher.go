@@ -280,6 +280,11 @@ func (c *watcher) doHandleStalledStateInitializingOrStopping(ctx context.Context
 	if err := wscontroller.DoDeleteWorkspaceOwner(ctx, ws, c.k8sC); err != nil {
 		return err
 	}
+	if cur.Spec.IsEphemeral {
+		if err := wscontroller.DeletePVC(ctx, ws, c.k8sC); err != nil {
+			return err
+		}
+	}
 
 	if err := c.doSetState(ctx, ws, cordiumv1.Workspace_Status_STOPPED); err != nil {
 		return err

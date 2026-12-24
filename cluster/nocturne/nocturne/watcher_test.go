@@ -23,6 +23,7 @@ import (
 
 	"context"
 
+	workspacecommon "github.com/octelium/cordium/cluster/common"
 	otests "github.com/octelium/cordium/cluster/common/tests"
 	"github.com/octelium/octelium/apis/main/cordiumv1"
 	"github.com/octelium/octelium/apis/main/corev1"
@@ -36,6 +37,9 @@ import (
 	"github.com/octelium/octelium/pkg/grpcerr"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/stretchr/testify/assert"
+	k8scorev1 "k8s.io/api/core/v1"
+	k8serr "k8s.io/apimachinery/pkg/api/errors"
+	k8smetav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func TestServer(t *testing.T) {
@@ -178,7 +182,9 @@ func TestStalledState(t *testing.T) {
 				Metadata: &metav1.Metadata{
 					Name: fmt.Sprintf("ws-%s", utilrand.GetRandomStringCanonical(6)),
 				},
-				Spec: &cordiumv1.Workspace_Spec{},
+				Spec: &cordiumv1.Workspace_Spec{
+					IsEphemeral: true,
+				},
 				Status: &cordiumv1.Workspace_Status{
 					UserRef:           umetav1.GetObjectReference(usr.Usr),
 					SessionRef:        umetav1.GetObjectReference(usr.Session),
@@ -194,6 +200,14 @@ func TestStalledState(t *testing.T) {
 			})
 			assert.Nil(t, err)
 
+			_, err = fakeC.K8sC.CoreV1().PersistentVolumeClaims(workspacecommon.K8sNS).Create(ctx,
+				&k8scorev1.PersistentVolumeClaim{
+					ObjectMeta: k8smetav1.ObjectMeta{
+						Name: fmt.Sprintf("ws-%s", ws.Metadata.Uid),
+					},
+				}, k8smetav1.CreateOptions{})
+			assert.Nil(t, err)
+
 			if tt.isChanged {
 				cur := pbutils.Clone(ws).(*cordiumv1.Workspace)
 				cur.Status.State = cordiumv1.Workspace_Status_INITIALIZING
@@ -207,6 +221,9 @@ func TestStalledState(t *testing.T) {
 			cur, err := fakeC.OcteliumC.CordiumC().GetWorkspace(ctx, &rmetav1.GetOptions{Uid: ws.Metadata.Uid})
 			assert.Nil(t, err)
 
+			_, pvcErr := fakeC.K8sC.CoreV1().PersistentVolumeClaims(workspacecommon.K8sNS).Get(ctx,
+				fmt.Sprintf("ws-%s", ws.Metadata.Uid), k8smetav1.GetOptions{})
+
 			_, sessErr := fakeC.OcteliumC.CoreC().GetSession(ctx, &rmetav1.GetOptions{Uid: usr.Session.Metadata.Uid})
 
 			if !tt.isStopped {
@@ -214,6 +231,7 @@ func TestStalledState(t *testing.T) {
 				assert.NotNil(t, cur.Status.SessionRef)
 				assert.Nil(t, cur.Status.Failure)
 				assert.Nil(t, sessErr)
+				assert.Nil(t, pvcErr)
 				return
 			}
 
@@ -234,6 +252,7 @@ func TestStalledState(t *testing.T) {
 			}
 			assert.NotNil(t, sessErr)
 			assert.True(t, grpcerr.IsNotFound(sessErr))
+			assert.True(t, k8serr.IsNotFound(pvcErr))
 		})
 	}
 }

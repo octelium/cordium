@@ -46,6 +46,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"golang.org/x/crypto/ssh"
 	"google.golang.org/grpc"
+	k8scorev1 "k8s.io/api/core/v1"
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
 	k8smetav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -582,4 +583,125 @@ func TestStartWorkspaceErrors(t *testing.T) {
 		assert.Nil(t, err)
 		ctl.WaitUntilAllWatchersClosed()
 	})
+}
+
+func TestEphemeralStorage(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tst, err := otests.Initialize(nil)
+	assert.Nil(t, err, "%+v", err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	fakeC := tst.C
+
+	startTestSupervisor(t, &tstSupervisor{})
+
+	regionRef := &metav1.ObjectReference{
+		Name: utilrand.GetRandomStringCanonical(8),
+		Uid:  vutils.UUIDv4(),
+	}
+
+	ctl := newTestController(ctx, t, fakeC, regionRef)
+	ctl.k8sC = k8sfake.NewClientset()
+
+	createWorkspace := func(t *testing.T, state cordiumv1.Workspace_Status_State, isEphemeral bool) *cordiumv1.Workspace {
+		ws, err := fakeC.OcteliumC.CordiumC().CreateWorkspace(ctx, &cordiumv1.Workspace{
+			Metadata: &metav1.Metadata{
+				Name: wsutils.GenWorkspaceName(),
+			},
+			Spec: &cordiumv1.Workspace_Spec{
+				IsEphemeral: isEphemeral,
+			},
+			Status: &cordiumv1.Workspace_Status{
+				State:     state,
+				RegionRef: regionRef,
+				Run: &cordiumv1.Workspace_Status_Run{
+					Id: utilrand.GetRandomStringCanonical(8),
+				},
+			},
+		})
+		assert.Nil(t, err)
+		return ws
+	}
+
+	getPVC := func(ws *cordiumv1.Workspace) (*k8scorev1.PersistentVolumeClaim, error) {
+		return ctl.k8sC.CoreV1().PersistentVolumeClaims(ns).Get(ctx, ctl.getPVCName(ws), k8smetav1.GetOptions{})
+	}
+
+	createPVC := func(t *testing.T, ws *cordiumv1.Workspace, runID string) {
+		_, err := ctl.k8sC.CoreV1().PersistentVolumeClaims(ns).Create(ctx, &k8scorev1.PersistentVolumeClaim{
+			ObjectMeta: k8smetav1.ObjectMeta{
+				Name:      ctl.getPVCName(ws),
+				Namespace: ns,
+				Labels: map[string]string{
+					"octelium.com/workspace-run-id": runID,
+					"tst":                           "previous",
+				},
+			},
+		}, k8smetav1.CreateOptions{})
+		assert.Nil(t, err)
+	}
+
+	for _, tt := range []struct {
+		name        string
+		isEphemeral bool
+		isSameRun   bool
+		isReplaced  bool
+	}{
+		{name: "the storage of a previous run is replaced", isEphemeral: true, isReplaced: true},
+		{name: "the storage of the same run is retained", isEphemeral: true, isSameRun: true},
+		{name: "the storage of a persistent Workspace is retained"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ws := createWorkspace(t, cordiumv1.Workspace_Status_INIT_REQUEST, tt.isEphemeral)
+			runID := utilrand.GetRandomStringCanonical(8)
+			if tt.isSameRun {
+				runID = ws.Status.Run.Id
+			}
+			createPVC(t, ws, runID)
+
+			err := ctl.startWorkspace(ctx, ws)
+			assert.Nil(t, err, "%+v", err)
+
+			pvc, err := getPVC(ws)
+			assert.Nil(t, err)
+			if tt.isReplaced {
+				assert.Empty(t, pvc.Labels["tst"])
+				assert.Equal(t, ws.Status.Run.Id, pvc.Labels["octelium.com/workspace-run-id"])
+			} else {
+				assert.Equal(t, "previous", pvc.Labels["tst"])
+			}
+
+			err = ctl.getWatcher(ws.Metadata.Uid).detach()
+			assert.Nil(t, err)
+		})
+	}
+
+	for _, isEphemeral := range []bool{true, false} {
+		t.Run(fmt.Sprintf("stopping a Workspace with isEphemeral=%t", isEphemeral), func(t *testing.T) {
+			ws := createWorkspace(t, cordiumv1.Workspace_Status_RUNNING, isEphemeral)
+			createPVC(t, ws, ws.Status.Run.Id)
+
+			wtchr, err := ctl.setWatcher(ws, false)
+			assert.Nil(t, err)
+			err = wtchr.waitUntilWorkspaceSupInitialized(ctx)
+			assert.Nil(t, err)
+
+			err = wtchr.handleStatus(ctx, cordiumv1.Workspace_Status_STOPPING)
+			assert.Nil(t, err)
+			err = wtchr.handleStatus(ctx, cordiumv1.Workspace_Status_STOPPED)
+			assert.Nil(t, err)
+
+			_, err = getPVC(ws)
+			if isEphemeral {
+				assert.True(t, k8serr.IsNotFound(err))
+			} else {
+				assert.Nil(t, err)
+			}
+		})
+	}
+
+	ctl.WaitUntilAllWatchersClosed()
 }

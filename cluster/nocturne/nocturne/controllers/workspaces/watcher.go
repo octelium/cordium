@@ -971,6 +971,7 @@ func (c *statusWatcher) onStopped(ctx context.Context) error {
 		func(ctx context.Context) error {
 			return c.ctl.doOnDeleteK8s(ctx, c.ws)
 		},
+		c.deleteEphemeralStorage,
 		c.setStoppedResult,
 	} {
 		if err := c.doWithRetry(ctx, fn); err != nil {
@@ -1066,6 +1067,22 @@ func (c *statusWatcher) deleteSession(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+func (c *statusWatcher) deleteEphemeralStorage(ctx context.Context) error {
+	ws, err := c.octeliumC.CordiumC().GetWorkspace(ctx, &rmetav1.GetOptions{Uid: c.uid})
+	if err != nil {
+		if grpcerr.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+
+	if !ws.Spec.IsEphemeral {
+		return nil
+	}
+
+	return DeletePVC(ctx, ws, c.ctl.k8sC)
 }
 
 func (c *statusWatcher) setStoppedResult(ctx context.Context) error {

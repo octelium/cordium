@@ -40,7 +40,6 @@ import (
 	"go.uber.org/zap"
 	"google.golang.org/grpc/status"
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
-	k8smetav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 )
 
@@ -135,8 +134,10 @@ func (c *Controller) OnAdd(ctx context.Context, ws *cordiumv1.Workspace) error {
 		return c.startWorkspace(ctx, ws)
 	}
 
-	if err := c.setPersistentVolumeClaim(ctx, ws); err != nil {
-		return errors.Errorf("Could not set persistentVolumeClaim: %+v", err)
+	if !ws.Spec.IsEphemeral {
+		if err := c.setPersistentVolumeClaim(ctx, ws); err != nil {
+			return errors.Errorf("Could not set persistentVolumeClaim: %+v", err)
+		}
 	}
 
 	zap.S().Debugf("Workspace: %s is not in init mode. Nothing to be done....", ws.Metadata.Name)
@@ -346,7 +347,7 @@ func (c *Controller) OnDelete(ctx context.Context, ws *cordiumv1.Workspace) erro
 		}
 	}
 
-	if err := c.removePersistentClaim(ctx, ws); err != nil {
+	if err := DeletePVC(ctx, ws, c.k8sC); err != nil {
 		return err
 	}
 
@@ -418,7 +419,7 @@ func (c *Controller) stopWorkspace(ctx context.Context, ws *cordiumv1.Workspace)
 	}
 
 	if ws.Spec.IsEphemeral {
-		if err := c.removePersistentClaim(ctx, ws); err != nil {
+		if err := DeletePVC(ctx, ws, c.k8sC); err != nil {
 			return err
 		}
 	}
@@ -556,17 +557,4 @@ func (c *Controller) WaitUntilAllWatchersClosed() {
 	zap.L().Info("Starting to wait for all Workspace watchers to close")
 	c.wg.Wait()
 	zap.L().Info("All Workspace watchers successfully closed")
-}
-
-func (c *Controller) removePersistentClaim(ctx context.Context, ws *cordiumv1.Workspace) error {
-
-	zap.L().Debug("Removing PVC", zap.String("ws", ws.Metadata.Name))
-	if err := c.k8sC.CoreV1().PersistentVolumeClaims(ns).Delete(ctx,
-		c.getPVCName(ws), k8smetav1.DeleteOptions{}); err != nil {
-		if !k8serr.IsNotFound(err) {
-			zap.L().Warn("Could not delete pvc: %+v", zap.Error(err), zap.String("wsName", ws.Metadata.Name))
-		}
-	}
-
-	return nil
 }
