@@ -70,6 +70,10 @@ func (c *watcher) startStorageLoop(ctx context.Context) {
 				zap.L().Error("Could not handle WorkspaceSnapshots by watcher", zap.Error(err))
 			}
 
+			if err := c.handleBuilds(ctx); err != nil {
+				zap.L().Error("Could not handle builds by watcher", zap.Error(err))
+			}
+
 			if err := c.handleVolumes(ctx); err != nil {
 				zap.L().Error("Could not handle Volumes by watcher", zap.Error(err))
 			}
@@ -83,6 +87,14 @@ func (c *watcher) handleWorkspaceSnapshots(ctx context.Context) error {
 	}
 
 	return c.ctl.ReconcileWorkspaceSnapshots(ctx)
+}
+
+func (c *watcher) handleBuilds(ctx context.Context) error {
+	if c.ctl == nil {
+		return nil
+	}
+
+	return c.ctl.ReconcileBuilds(ctx)
 }
 
 func (c *watcher) handleVolumes(ctx context.Context) error {
@@ -297,21 +309,7 @@ func (c *watcher) doHandleStalledStateInitializingOrStopping(ctx context.Context
 		}
 	}
 
-	if err := c.doSetState(ctx, ws, cordiumv1.Workspace_Status_STOPPED); err != nil {
-		return err
-	}
-
-	if ws.Status.IsBuild {
-		if _, err := c.octeliumC.CordiumC().DeleteWorkspace(ctx, &rmetav1.DeleteOptions{
-			Uid: ws.Metadata.Uid,
-		}); err != nil {
-			if !grpcerr.IsNotFound(err) {
-				return err
-			}
-		}
-	}
-
-	return nil
+	return c.doSetState(ctx, ws, cordiumv1.Workspace_Status_STOPPED)
 }
 
 func isMaxActiveDurationExceeded(ws *cordiumv1.Workspace, cc *cordiumv1.ClusterConfig) bool {

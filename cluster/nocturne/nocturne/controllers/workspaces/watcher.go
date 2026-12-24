@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
-	"slices"
 	"sync"
 	"time"
 
@@ -1091,77 +1090,7 @@ func (c *statusWatcher) setStoppedResult(ctx context.Context) error {
 	c.mu.RUnlock()
 
 	if c.ws.Status.IsBuild {
-		zap.L().Debug("Workspace is a prebuild. Deleting it", zap.String("name", c.name))
-
-		zap.L().Debug("Getting the prebuild to set it as the current Template prebuild",
-			zap.String("uid", c.ws.Status.TemplateRef.Uid))
-
-		tmpl, err := c.octeliumC.CordiumC().GetTemplate(ctx, &rmetav1.GetOptions{
-			Uid: c.ws.Status.TemplateRef.Uid,
-		})
-		if err != nil {
-			if grpcerr.IsNotFound(err) {
-				return nil
-			}
-			return err
-		}
-
-		if failure == nil {
-			hasRun, err := c.hasRun(ctx)
-			if err != nil {
-				return err
-			}
-			if !hasRun {
-				failure = &cordiumv1.Workspace_Status_Failure{
-					Message: "The build was stopped before it was completed",
-					Type: &cordiumv1.Workspace_Status_Failure_StartupUnknown_{
-						StartupUnknown: &cordiumv1.Workspace_Status_Failure_StartupUnknown{},
-					},
-				}
-			}
-		}
-
-		if tmpl.Status.BuildInfo != nil {
-			runIdx := slices.IndexFunc(tmpl.Status.BuildInfo.Builds,
-				func(b *cordiumv1.Template_Status_BuildInfo_Build) bool {
-					return c.ws.Metadata.SystemLabels != nil && b.Id == c.ws.Metadata.SystemLabels["build-id"]
-				})
-			if runIdx >= 0 {
-				run := tmpl.Status.BuildInfo.Builds[runIdx]
-
-				if run.IsCanceled {
-					run.State = cordiumv1.Template_Status_BuildInfo_Build_STATE_FAILED
-				} else {
-					run.DoneAt = pbutils.Now()
-					if failure != nil {
-						run.State = cordiumv1.Template_Status_BuildInfo_Build_STATE_FAILED
-						run.Failure = failure
-					} else {
-						run.State = cordiumv1.Template_Status_BuildInfo_Build_STATE_READY
-						tmpl.Status.BuildInfo.CurrentReadyBuildID = run.Id
-					}
-				}
-
-				if tmpl.Status.BuildInfo.CurrentRunningBuildID == run.Id {
-					tmpl.Status.BuildInfo.CurrentRunningBuildID = ""
-				}
-
-				tmpl, err = c.octeliumC.CordiumC().UpdateTemplate(ctx, tmpl)
-				if err != nil {
-					return err
-				}
-
-				if run.State == cordiumv1.Template_Status_BuildInfo_Build_STATE_READY {
-					if err := c.ctl.createTemplateSnapshot(ctx, c.ws, tmpl); err != nil {
-						zap.L().Warn("Could not createTemplateSnapshot", zap.Error(err))
-					}
-				}
-
-			}
-
-		}
-
-		return nil
+		return c.setBuildStoppedResult(ctx, failure)
 	}
 
 	ws, err := c.octeliumC.CordiumC().GetWorkspace(ctx, &rmetav1.GetOptions{
@@ -1194,21 +1123,26 @@ func (c *statusWatcher) setStoppedResult(ctx context.Context) error {
 		}
 	}
 
-	/*
-		if ws.Status.IsBuild {
-			zap.L().Debug("Deleting build Workspace", zap.String("ws", ws.Metadata.Name))
-			_, err := c.octeliumC.CordiumC().DeleteWorkspace(ctx, &rmetav1.DeleteOptions{
-				Uid: c.ws.Metadata.Uid,
-			})
-			if err != nil {
-				if !grpcerr.IsNotFound(err) {
-					return err
-				}
-			}
-		}
-	*/
-
 	return nil
+}
+
+func (c *statusWatcher) setBuildStoppedResult(ctx context.Context, failure *cordiumv1.Workspace_Status_Failure) error {
+	if failure == nil {
+		hasRun, err := c.hasRun(ctx)
+		if err != nil {
+			return err
+		}
+
+		if hasRun {
+			zap.L().Debug("The build has run. It becomes ready once its storage is snapshotted",
+				zap.String("name", c.name))
+			return nil
+		}
+
+		failure = getBuildIncompleteFailure()
+	}
+
+	return c.ctl.setBuildFailed(ctx, c.ws, failure)
 }
 
 func (c *statusWatcher) hasRun(ctx context.Context) (bool, error) {

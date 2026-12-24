@@ -1046,13 +1046,13 @@ func TestBuildResult(t *testing.T) {
 		hasFailure    bool
 	}{
 		{
-			name: "a completed build is ready",
+			name: "a completed build waits for its snapshot",
 			states: []cordiumv1.Workspace_Status_State{
 				cordiumv1.Workspace_Status_PREPARING,
 				cordiumv1.Workspace_Status_RUNNING,
 				cordiumv1.Workspace_Status_STOPPING,
 			},
-			expectedState: cordiumv1.Template_Status_BuildInfo_Build_STATE_READY,
+			expectedState: cordiumv1.Template_Status_BuildInfo_Build_STATE_RUNNING,
 		},
 		{
 			name: "a build that never ran is failed",
@@ -1090,6 +1090,12 @@ func TestBuildResult(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			prevBuildID := utilrand.GetRandomStringCanonical(8)
 			buildID := utilrand.GetRandomStringCanonical(8)
+			runningBuildID := buildID
+			state := cordiumv1.Template_Status_BuildInfo_Build_STATE_RUNNING
+			if tt.isCanceled {
+				runningBuildID = ""
+				state = cordiumv1.Template_Status_BuildInfo_Build_STATE_FAILED
+			}
 
 			tmpl, err := fakeC.OcteliumC.CordiumC().CreateTemplate(ctx, &cordiumv1.Template{
 				Metadata: &metav1.Metadata{
@@ -1101,7 +1107,7 @@ func TestBuildResult(t *testing.T) {
 						Builds: []*cordiumv1.Template_Status_BuildInfo_Build{
 							{
 								Id:         buildID,
-								State:      cordiumv1.Template_Status_BuildInfo_Build_STATE_RUNNING,
+								State:      state,
 								IsCanceled: tt.isCanceled,
 							},
 							{
@@ -1109,7 +1115,7 @@ func TestBuildResult(t *testing.T) {
 								State: cordiumv1.Template_Status_BuildInfo_Build_STATE_READY,
 							},
 						},
-						CurrentRunningBuildID: buildID,
+						CurrentRunningBuildID: runningBuildID,
 						CurrentReadyBuildID:   prevBuildID,
 					},
 				},
@@ -1153,12 +1159,12 @@ func TestBuildResult(t *testing.T) {
 			bld := cur.Status.BuildInfo.Builds[0]
 			assert.Equal(t, tt.expectedState, bld.State)
 			assert.Equal(t, tt.hasFailure, bld.Failure != nil)
-			assert.Empty(t, cur.Status.BuildInfo.CurrentRunningBuildID)
+			assert.Equal(t, prevBuildID, cur.Status.BuildInfo.CurrentReadyBuildID)
 
-			if tt.expectedState == cordiumv1.Template_Status_BuildInfo_Build_STATE_READY {
-				assert.Equal(t, buildID, cur.Status.BuildInfo.CurrentReadyBuildID)
+			if tt.expectedState == cordiumv1.Template_Status_BuildInfo_Build_STATE_RUNNING {
+				assert.Equal(t, buildID, cur.Status.BuildInfo.CurrentRunningBuildID)
 			} else {
-				assert.Equal(t, prevBuildID, cur.Status.BuildInfo.CurrentReadyBuildID)
+				assert.Empty(t, cur.Status.BuildInfo.CurrentRunningBuildID)
 			}
 		})
 	}

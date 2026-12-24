@@ -799,9 +799,7 @@ func getPVCNameByWorkspaceUID(uid string) string {
 }
 
 func (c *Controller) getTemplateBuildName(tmpl *cordiumv1.Template) string {
-	return fmt.Sprintf("%s-%s",
-		tmpl.Metadata.Uid,
-		tmpl.Status.BuildInfo.CurrentReadyBuildID)
+	return getBuildSnapshotName(tmpl, tmpl.Status.GetBuildInfo().GetCurrentReadyBuildID())
 }
 
 func (c *Controller) getStorageClassName(ctx context.Context, ws *cordiumv1.Workspace) string {
@@ -842,32 +840,6 @@ func (c *Controller) getStorageClassName(ctx context.Context, ws *cordiumv1.Work
 	}
 
 	return ""
-}
-
-func (c *Controller) createTemplateSnapshot(ctx context.Context,
-	ws *cordiumv1.Workspace, tmpl *cordiumv1.Template) error {
-	if ldflags.IsTest() {
-		return nil
-	}
-
-	if !ucordiumv1.ToTemplate(tmpl).HasReadyBuild() {
-		return nil
-	}
-
-	zap.L().Debug("Creating template volume snapshot", zap.Any("tmpl", tmpl))
-
-	_, err := c.createVolumeSnapshot(ctx, &createVolumeSnapshotReq{
-		name:    c.getTemplateBuildName(tmpl),
-		pvcName: c.getPVCName(ws),
-		labels: map[string]string{
-			"octelium.com/template-uid":  tmpl.Metadata.Uid,
-			"octelium.com/parent-ws-uid": ws.Metadata.Uid,
-		},
-		workspace: ws,
-		template:  tmpl,
-	})
-
-	return err
 }
 
 type createVolumeSnapshotReq struct {
