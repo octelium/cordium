@@ -30,6 +30,7 @@ import (
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/zap"
+	"google.golang.org/grpc"
 )
 
 func TestServer(t *testing.T) {
@@ -84,4 +85,53 @@ func TestSetEnvExistingKey(t *testing.T) {
 	assert.Equal(t, env[0], "KEY1=val2")
 	assert.Equal(t, env[1], "KEY2=val3")
 	assert.False(t, setEnvExistingKey(env, "KEY5", "val"))
+}
+
+type tstListenStateSrv struct {
+	grpc.ServerStream
+	ctx    context.Context
+	states []cordiumv1.Workspace_Status_State
+	onSend func(st cordiumv1.Workspace_Status_State)
+}
+
+func (s *tstListenStateSrv) Context() context.Context {
+	return s.ctx
+}
+
+func (s *tstListenStateSrv) Send(msg *ccordiumv1.ListenStateResponse) error {
+	s.states = append(s.states, msg.State)
+	s.onSend(msg.State)
+	return nil
+}
+
+func TestListenState(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	srv := &Server{}
+	srv.statusSubscribersMap.subscribersMap = make(map[string]*statusSubscription)
+	srv.setState(cordiumv1.Workspace_Status_PREPARING)
+
+	strm := &tstListenStateSrv{
+		ctx: ctx,
+		onSend: func(st cordiumv1.Workspace_Status_State) {
+			switch st {
+			case cordiumv1.Workspace_Status_PREPARING:
+				srv.setState(cordiumv1.Workspace_Status_RUNNING)
+			case cordiumv1.Workspace_Status_RUNNING:
+				srv.setState(cordiumv1.Workspace_Status_STOPPING)
+			case cordiumv1.Workspace_Status_STOPPING:
+				cancel()
+			}
+		},
+	}
+
+	err := srv.ListenState(&ccordiumv1.ListenStateRequest{}, strm)
+	assert.Nil(t, err, "%+v", err)
+	assert.Equal(t, []cordiumv1.Workspace_Status_State{
+		cordiumv1.Workspace_Status_PREPARING,
+		cordiumv1.Workspace_Status_RUNNING,
+		cordiumv1.Workspace_Status_STOPPING,
+	}, strm.states)
+	assert.Equal(t, 0, len(srv.statusSubscribersMap.subscribersMap))
 }

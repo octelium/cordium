@@ -258,13 +258,14 @@ func getShellCommand(ctx context.Context, cmdStr string) *exec.Cmd {
 }
 
 func (s *Server) setStatus(st cordiumv1.Workspace_Status_State) {
+	s.statusSubscribersMap.mu.Lock()
+	defer s.statusSubscribersMap.mu.Unlock()
+
 	s.status.mu.Lock()
 	zap.L().Debug("Setting status", zap.String("status", st.String()))
 	s.status.status = st
 	s.status.mu.Unlock()
 
-	s.statusSubscribersMap.mu.RLock()
-	defer s.statusSubscribersMap.mu.RUnlock()
 	for _, sub := range s.statusSubscribersMap.subscribersMap {
 		select {
 		case sub.statusCh <- st:

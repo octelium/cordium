@@ -27,6 +27,7 @@ import (
 	"github.com/octelium/octelium/apis/main/cordiumv1"
 	"github.com/octelium/octelium/pkg/utils/ldflags"
 	"github.com/stretchr/testify/assert"
+	"google.golang.org/grpc"
 )
 
 func TestServer(t *testing.T) {
@@ -162,4 +163,53 @@ func TestLimits(t *testing.T) {
 		assert.Equal(t, int64(128*1000), srv.getLimitMemoryMegabytes())
 		assert.Equal(t, int64(10000*1000), srv.getLimitMillicores())
 	}
+}
+
+type tstListenStateSrv struct {
+	grpc.ServerStream
+	ctx    context.Context
+	states []cordiumv1.Workspace_Status_State
+	onSend func(st cordiumv1.Workspace_Status_State)
+}
+
+func (s *tstListenStateSrv) Context() context.Context {
+	return s.ctx
+}
+
+func (s *tstListenStateSrv) Send(msg *ccordiumv1.ListenStateResponse) error {
+	s.states = append(s.states, msg.State)
+	s.onSend(msg.State)
+	return nil
+}
+
+func TestListenState(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	srv := &Server{}
+	srv.statusSubscribersMap.subscribersMap = make(map[string]*statusSubscription)
+	srv.setStatus(cordiumv1.Workspace_Status_PREPARING)
+
+	strm := &tstListenStateSrv{
+		ctx: ctx,
+		onSend: func(st cordiumv1.Workspace_Status_State) {
+			switch st {
+			case cordiumv1.Workspace_Status_PREPARING:
+				srv.setStatus(cordiumv1.Workspace_Status_RUNNING)
+			case cordiumv1.Workspace_Status_RUNNING:
+				srv.setStatus(cordiumv1.Workspace_Status_STOPPING)
+			case cordiumv1.Workspace_Status_STOPPING:
+				cancel()
+			}
+		},
+	}
+
+	err := srv.ListenState(&ccordiumv1.ListenStateRequest{}, strm)
+	assert.Nil(t, err, "%+v", err)
+	assert.Equal(t, []cordiumv1.Workspace_Status_State{
+		cordiumv1.Workspace_Status_PREPARING,
+		cordiumv1.Workspace_Status_RUNNING,
+		cordiumv1.Workspace_Status_STOPPING,
+	}, strm.states)
+	assert.Equal(t, 0, len(srv.statusSubscribersMap.subscribersMap))
 }

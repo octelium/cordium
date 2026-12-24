@@ -1322,12 +1322,13 @@ func (s *Server) WaitUntilReady(req *ccordiumv1.WaitUntilReadyRequest, srv ccord
 */
 
 func (s *Server) setState(st cordiumv1.Workspace_Status_State) {
+	s.statusSubscribersMap.mu.Lock()
+	defer s.statusSubscribersMap.mu.Unlock()
+
 	s.mu.Lock()
 	s.state = st
 	s.mu.Unlock()
 
-	s.statusSubscribersMap.mu.RLock()
-	defer s.statusSubscribersMap.mu.RUnlock()
 	for _, sub := range s.statusSubscribersMap.subscribersMap {
 		select {
 		case sub.statusCh <- st:
@@ -1342,7 +1343,7 @@ type statusSubscription struct {
 	statusCh chan cordiumv1.Workspace_Status_State
 }
 
-func (s *Server) subscribeStatusListener() *statusSubscription {
+func (s *Server) subscribeStatusListener() (*statusSubscription, cordiumv1.Workspace_Status_State) {
 	statusSubscription := &statusSubscription{
 		id:       utilrand.GetRandomString(12),
 		statusCh: make(chan cordiumv1.Workspace_Status_State, 1000),
@@ -1351,7 +1352,10 @@ func (s *Server) subscribeStatusListener() *statusSubscription {
 	defer s.statusSubscribersMap.mu.Unlock()
 	s.statusSubscribersMap.subscribersMap[statusSubscription.id] = statusSubscription
 
-	return statusSubscription
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	return statusSubscription, s.state
 }
 
 func (s *Server) unsubscribeStatusListener(sub *statusSubscription) {
@@ -1367,9 +1371,8 @@ func (s *Server) ListenState(req *ccordiumv1.ListenStateRequest, srv ccordiumv1.
 
 	zap.L().Debug("ListenState request")
 
-	s.mu.RLock()
-	initState := s.state
-	s.mu.RUnlock()
+	sub, initState := s.subscribeStatusListener()
+	defer s.unsubscribeStatusListener(sub)
 
 	zap.L().Debug("Sending init status in ListenState", zap.String("status", initState.String()))
 	if err := srv.Send(&ccordiumv1.ListenStateResponse{
@@ -1377,10 +1380,6 @@ func (s *Server) ListenState(req *ccordiumv1.ListenStateRequest, srv ccordiumv1.
 	}); err != nil {
 		return err
 	}
-
-	sub := s.subscribeStatusListener()
-
-	defer s.unsubscribeStatusListener(sub)
 
 	zap.L().Debug("Starting ListenState loop")
 
