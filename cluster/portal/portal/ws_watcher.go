@@ -36,7 +36,7 @@ func (s *Server) doSendWorkspaceUpdateMessage(ctx context.Context, dctx *dctx, w
 		zap.L().Debug("Sending Workspace state",
 			zap.String("state", ws.Status.State.String()), zap.String("dctxID", dctx.id))
 	*/
-	if err := dctx.sendMessageServer(&cordiumv1.ServerMessage{
+	if err := dctx.sendUpdate(&cordiumv1.ServerMessage{
 		Type: &cordiumv1.ServerMessage_WorkspaceUpdate_{
 			WorkspaceUpdate: &cordiumv1.ServerMessage_WorkspaceUpdate{
 				Workspace: ws,

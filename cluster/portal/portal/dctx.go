@@ -37,6 +37,14 @@ import (
 	"go.uber.org/zap"
 )
 
+const (
+	wsWriteTimeout = 10 * time.Second
+
+	maxClientMessageBytes = 64 * 1024
+
+	maxPendingUpdates = 1024
+)
+
 type dctx struct {
 	id string
 
@@ -61,6 +69,9 @@ type dctx struct {
 	cancelFn context.CancelFunc
 
 	msgSrvCh chan *cordiumv1.ServerMessage
+
+	updateCh     chan []byte
+	updateFullCh chan struct{}
 
 	pingCh     chan struct{}
 	sendDoneCh chan struct{}
@@ -94,6 +105,9 @@ func newDctx(ctx context.Context,
 		},
 		msgSrvCh: make(chan *cordiumv1.ServerMessage, 1024),
 
+		updateCh:     make(chan []byte, maxPendingUpdates),
+		updateFullCh: make(chan struct{}, 1),
+
 		pingCh:     make(chan struct{}, 3),
 		sendDoneCh: make(chan struct{}, 3),
 		recvDoneCh: make(chan struct{}, 3),
@@ -108,6 +122,8 @@ func newDctx(ctx context.Context,
 
 		activityCtl: activityCtl,
 	}
+
+	wsConn.SetReadLimit(maxClientMessageBytes)
 
 	zap.S().Debugf("new dctx %s created", ret.id)
 
@@ -126,6 +142,8 @@ func (c *dctx) waitAndClose(ctx context.Context) error {
 		zap.S().Debugf("dctx: %s wait ended by send ch", c.id)
 	case <-c.recvDoneCh:
 		zap.S().Debugf("dctx: %s wait ended by recv ch", c.id)
+	case <-c.updateFullCh:
+		zap.L().Warn("Closing a connection that is too slow to receive the updates", zap.String("dctxID", c.id))
 	}
 
 	c.cancelFn()
@@ -196,12 +214,33 @@ func (c *dctx) doPingLoop(ctx context.Context) {
 
 func (c *dctx) doWriteToWs(data []byte) error {
 	c.websocket.Lock()
-	if err := c.websocket.conn.WriteMessage(websocket.BinaryMessage, data); err != nil {
-		c.websocket.Unlock()
+	defer c.websocket.Unlock()
+
+	if err := c.websocket.conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout)); err != nil {
 		return err
 	}
-	c.websocket.Unlock()
-	return nil
+
+	return c.websocket.conn.WriteMessage(websocket.BinaryMessage, data)
+}
+
+func (c *dctx) sendUpdate(msg *cordiumv1.ServerMessage) error {
+	payload, err := encodeServerMessage(msg)
+	if err != nil {
+		return err
+	}
+
+	select {
+	case c.updateCh <- payload:
+		return nil
+	default:
+	}
+
+	select {
+	case c.updateFullCh <- struct{}{}:
+	default:
+	}
+
+	return errors.Errorf("Too many pending updates for the connection: %s", c.id)
 }
 
 func (c *dctx) sendMessageServer(msg *cordiumv1.ServerMessage) error {
@@ -246,7 +285,11 @@ func (c *dctx) startReceiveLoop(ctx context.Context) {
 				errN = 0
 			}
 
-			c.recvCh <- msg
+			select {
+			case c.recvCh <- msg:
+			case <-ctx.Done():
+				return
+			}
 		}
 	}
 
@@ -320,7 +363,9 @@ func (c *dctx) handleClientMsg(ctx context.Context, msg *cordiumv1.ClientMessage
 	case *cordiumv1.ClientMessage_ListenTerminalRequest:
 		req := msg.GetListenTerminalRequest()
 
-		supC, err := func() (*suputils.WorkspaceSupClient, error) {
+		ctx, cancelFn := context.WithCancel(ctx)
+
+		term, err := func() (*terminal, error) {
 			c.terminalMap.mu.Lock()
 			defer c.terminalMap.mu.Unlock()
 
@@ -334,24 +379,22 @@ func (c *dctx) handleClientMsg(ctx context.Context, msg *cordiumv1.ClientMessage
 				return nil, err
 			}
 
-			term := newTerminal(req.Id, supC, c.msgSrvCh, c.terminalMap.removeTerminal)
-			if err := term.run(ctx); err != nil {
-				return nil, err
-			}
+			ret := newTerminal(req.Id, supC, c.msgSrvCh, cancelFn, c.terminalMap.removeTerminal)
+			c.terminalMap.terminalMap[req.Id] = ret
 
-			c.terminalMap.terminalMap[req.Id] = term
-
-			return supC, nil
+			return ret, nil
 		}()
-		if err != nil {
+		if err != nil || term == nil {
+			cancelFn()
 			return err
 		}
 
-		if supC == nil {
-			return nil
+		if err := term.run(ctx); err != nil {
+			c.terminalMap.removeTerminal(term)
+			return err
 		}
 
-		c.activityCtl.Set(supC.GetUID())
+		c.activityCtl.Set(term.c.GetUID())
 	case *cordiumv1.ClientMessage_ListenTerminalEndRequest_:
 		req := msg.GetListenTerminalEndRequest()
 		if err := c.terminalMap.remove(req.Id); err != nil {
@@ -396,19 +439,28 @@ func (c *dctx) startSendLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case payload := <-c.updateCh:
+			if err := c.doWriteToWs(payload); err != nil {
+				c.logSendError(err)
+				return
+			}
 		case msg := <-c.msgSrvCh:
 			if err := c.sendMessageServer(msg); err != nil {
-				if websocket.IsCloseError(err,
-					websocket.CloseAbnormalClosure,
-					websocket.CloseNormalClosure,
-					websocket.CloseGoingAway) {
-					return
-				}
-				zap.L().Warn("Could not send websocket msg", zap.Error(err))
+				c.logSendError(err)
 				return
 			}
 		}
 	}
+}
+
+func (c *dctx) logSendError(err error) {
+	if websocket.IsCloseError(err,
+		websocket.CloseAbnormalClosure,
+		websocket.CloseNormalClosure,
+		websocket.CloseGoingAway) {
+		return
+	}
+	zap.L().Warn("Could not send websocket msg", zap.String("dctxID", c.id), zap.Error(err))
 }
 
 func decodeClientMessage(data []byte) (*cordiumv1.ClientMessage, error) {

@@ -133,15 +133,18 @@ func TestTerminalListener(t *testing.T) {
 			termMap := &terminalMap{
 				terminalMap: make(map[string]*terminal),
 			}
+			termCtx, cancelFn := context.WithCancel(ctx)
+			defer cancelFn()
 			term := &terminal{
 				id:       "tst-abcd",
 				termC:    &tstTerminalC{streams: tc.streams},
 				msgSrvCh: msgSrvCh,
+				cancelFn: cancelFn,
 				onDone:   termMap.removeTerminal,
 			}
 			termMap.terminalMap[term.id] = term
 
-			err := term.run(ctx)
+			err := term.run(termCtx)
 			assert.Nil(t, err)
 
 			var got []string

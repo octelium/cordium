@@ -54,11 +54,13 @@ func newTerminal(
 	tid string,
 	c *suputils.WorkspaceSupClient,
 	msgSrvCh chan<- *cordiumv1.ServerMessage,
+	cancelFn context.CancelFunc,
 	onDone func(t *terminal)) *terminal {
 	ret := &terminal{
 		c:        c,
 		termC:    c.TermC(),
 		msgSrvCh: msgSrvCh,
+		cancelFn: cancelFn,
 		onDone:   onDone,
 	}
 
@@ -102,12 +104,9 @@ func (t *terminal) run(ctx context.Context) error {
 	var err error
 	zap.S().Debugf("Starting running terminal listener: %s", t.id)
 
-	ctx, cancelFn := context.WithCancel(ctx)
-	t.cancelFn = cancelFn
-
 	t.stream, err = t.listen(ctx)
 	if err != nil {
-		cancelFn()
+		t.cancelFn()
 		return err
 	}
 
