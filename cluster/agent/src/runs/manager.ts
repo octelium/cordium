@@ -4,6 +4,7 @@ import type {
   ApprovalBlock,
   ApprovalDecision,
   Conversation,
+  ErrorInfo,
   FileInfo,
   Message,
   Run,
@@ -191,28 +192,36 @@ export class RunManager implements ToolContextProvider {
 
     this.runs.set(runId, ar);
     this.activeByConversation.set(conversationId, ar);
-    let current = store.update(conversationId, { activeRunId: runId })!;
+    let current: Conversation;
+    try {
+      current = store.update(conversationId, { activeRunId: runId })!;
 
-    this.push(ar, { type: "run.started", run: structuredClone(run) });
-    this.push(ar, {
-      type: "message.created",
-      message: structuredClone(userMessage),
-    });
-    this.push(ar, {
-      type: "message.created",
-      message: structuredClone(message),
-    });
-
-    const isFirst = conversation.title === DEFAULT_CONVERSATION_TITLE;
-    if (isFirst && text !== "") {
-      current = store.update(conversationId, { title: truncateTitle(text) })!;
+      this.push(ar, { type: "run.started", run: structuredClone(run) });
       this.push(ar, {
-        type: "conversation.updated",
-        conversation: structuredClone(current),
+        type: "message.created",
+        message: structuredClone(userMessage),
       });
-      if (this.opts.generateTitles) {
-        void this.generateTitle(conversationId, text, current.title);
+      this.push(ar, {
+        type: "message.created",
+        message: structuredClone(message),
+      });
+
+      const isFirst = conversation.title === DEFAULT_CONVERSATION_TITLE;
+      if (isFirst && text !== "") {
+        current = store.update(conversationId, { title: truncateTitle(text) })!;
+        this.push(ar, {
+          type: "conversation.updated",
+          conversation: structuredClone(current),
+        });
+        if (this.opts.generateTitles) {
+          void this.generateTitle(conversationId, text, current.title);
+        }
       }
+    } catch (err) {
+      this.clearActiveRun(ar);
+      this.release(ar);
+      this.runs.delete(runId);
+      throw err;
     }
 
     void this.execute(ar, current, text, attachments);
@@ -256,14 +265,59 @@ export class RunManager implements ToolContextProvider {
         runId: ar.run.id,
         error: err as Error,
       });
+    } finally {
+      this.release(ar);
     }
   }
 
+  private storeMessage(ar: ActiveRun): ErrorInfo | undefined {
+    const { store, logger } = this.opts;
+    try {
+      store.appendMessage(ar.run.conversationId, ar.message);
+      store.clearPending(ar.run.conversationId);
+      return undefined;
+    } catch (err) {
+      logger.error("Could not store the message", {
+        runId: ar.run.id,
+        error: err as Error,
+      });
+      return {
+        message: `Could not store the message: ${(err as Error).message}`,
+      };
+    }
+  }
+
+  private clearActiveRun(ar: ActiveRun) {
+    try {
+      this.opts.store.update(ar.run.conversationId, { activeRunId: undefined });
+    } catch (err) {
+      this.opts.logger.error("Could not update the conversation", {
+        runId: ar.run.id,
+        error: err as Error,
+      });
+    }
+  }
+
+  private release(ar: ActiveRun) {
+    const { run } = ar;
+    ar.done = true;
+    if (this.activeByConversation.get(run.conversationId) === ar) {
+      this.activeByConversation.delete(run.conversationId);
+    }
+    ar.listeners.clear();
+    ar.resolveDone();
+
+    setTimeout(() => {
+      if (this.runs.get(run.id) === ar) {
+        this.runs.delete(run.id);
+      }
+    }, this.retentionMs).unref();
+  }
+
   private finalize(ar: ActiveRun, result: BackendRunResult) {
-    const { store } = this.opts;
     const { run, message, builder } = ar;
     const cancelled = ar.controller.signal.aborted;
-    const status: RunStatus = cancelled ? "cancelled" : result.status;
+    let status: RunStatus = cancelled ? "cancelled" : result.status;
     const now = new Date().toISOString();
 
     for (const approval of [...ar.approvals.values()]) {
@@ -327,9 +381,16 @@ export class RunManager implements ToolContextProvider {
       ar.persistTimer = undefined;
     }
 
-    store.appendMessage(run.conversationId, message);
-    store.clearPending(run.conversationId);
-    store.update(run.conversationId, { activeRunId: undefined });
+    const storeError = this.storeMessage(ar);
+    if (storeError) {
+      builder.addBlock({ type: "error", message: storeError.message });
+      status = "failed";
+      message.status = "failed";
+      message.error = storeError;
+      run.status = "failed";
+      run.error = storeError;
+    }
+    this.clearActiveRun(ar);
 
     ar.done = true;
     this.activeByConversation.delete(run.conversationId);
@@ -347,15 +408,6 @@ export class RunManager implements ToolContextProvider {
             : "run.failed",
       run: structuredClone(run),
     });
-
-    ar.listeners.clear();
-    ar.resolveDone();
-
-    setTimeout(() => {
-      if (this.runs.get(run.id) === ar) {
-        this.runs.delete(run.id);
-      }
-    }, this.retentionMs).unref();
   }
 
   private emit(ar: ActiveRun, payload: AgentEventPayload) {
