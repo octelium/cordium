@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/octelium/cordium/cluster/common/octeliumc"
 	otests "github.com/octelium/cordium/cluster/common/tests"
 	"github.com/octelium/octelium/apis/main/cordiumv1"
 	"github.com/octelium/octelium/apis/main/corev1"
@@ -334,4 +335,97 @@ func TestUpdateMembershipOwner(t *testing.T) {
 	memOwner, err = update(mbrAdmin, memOwner, cordiumv1.Membership_Spec_ADMIN)
 	assert.Nil(t, err, "%+v", err)
 	assert.Equal(t, cordiumv1.Membership_Spec_ADMIN, memOwner.Spec.Role)
+}
+
+func tstSetOwnSpaceRules(t *testing.T, octeliumC octeliumc.ClientInterface,
+	rules ...*cordiumv1.ClusterConfig_Spec_Space_Ownership_Rule) {
+	ctx := context.Background()
+	cc, err := octeliumC.CordiumV1Utils().GetClusterConfig(ctx)
+	assert.Nil(t, err)
+
+	cc.Spec.Space = &cordiumv1.ClusterConfig_Spec_Space{
+		Ownership: &cordiumv1.ClusterConfig_Spec_Space_Ownership{
+			Rules: rules,
+		},
+	}
+
+	_, err = octeliumC.CordiumC().UpdateClusterConfig(ctx, cc)
+	assert.Nil(t, err)
+}
+
+func tstOwnSpaceRule(effect cordiumv1.ClusterConfig_Spec_Space_Ownership_Rule_Effect,
+	match string) *cordiumv1.ClusterConfig_Spec_Space_Ownership_Rule {
+	return &cordiumv1.ClusterConfig_Spec_Space_Ownership_Rule{
+		Effect: effect,
+		Condition: &cordiumv1.Condition{
+			Type: &cordiumv1.Condition_Match{
+				Match: match,
+			},
+		},
+	}
+}
+
+func TestMembershipOwnershipEligibility(t *testing.T) {
+
+	tst, err := otests.Initialize(nil)
+	assert.Nil(t, err, "%+v", err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	fakeC := tst.C
+	tstAllowAllOwnSpace(t, fakeC.OcteliumC)
+	srv, err := NewServer(context.Background(), fakeC.OcteliumC)
+	assert.Nil(t, err)
+	adminSrv := admin.NewServer(&admin.Opts{
+		OcteliumC:  fakeC.OcteliumC,
+		IsEmbedded: true,
+	})
+
+	newUser := func() *tstuser.User {
+		usr, err := tstuser.NewUserWithType(fakeC.OcteliumC, adminSrv, nil, nil, corev1.User_Spec_HUMAN, corev1.Session_Status_CLIENTLESS)
+		assert.Nil(t, err)
+		return usr
+	}
+
+	owner := newUser()
+	eligible := newUser()
+	excluded := newUser()
+
+	org, err := srv.CreateSpace(owner.Ctx(), &cordiumv1.Space{
+		Metadata: &metav1.Metadata{
+			Name: fmt.Sprintf("%s.cordium", utilrand.GetRandomStringCanonical(8)),
+		},
+		Spec: &cordiumv1.Space_Spec{},
+	})
+	assert.Nil(t, err)
+
+	create := func(usr *tstuser.User, role cordiumv1.CreateMembershipRequest_Role) (*cordiumv1.Membership, error) {
+		return srv.CreateMembership(owner.Ctx(), &cordiumv1.CreateMembershipRequest{
+			SpaceRef: umetav1.GetObjectReference(org),
+			UserType: &cordiumv1.CreateMembershipRequest_UserRef{
+				UserRef: umetav1.GetObjectReference(usr.Usr),
+			},
+			Role: role,
+		})
+	}
+
+	tstSetOwnSpaceRules(t, fakeC.OcteliumC,
+		tstOwnSpaceRule(cordiumv1.ClusterConfig_Spec_Space_Ownership_Rule_ALLOW,
+			fmt.Sprintf(`ctx.user.metadata.name == "%s"`, eligible.Usr.Metadata.Name)))
+
+	_, err = create(excluded, cordiumv1.CreateMembershipRequest_OWNER)
+	assert.NotNil(t, err)
+	assert.True(t, grpcerr.IsUnauthorized(err), "%+v", err)
+
+	mem, err := create(eligible, cordiumv1.CreateMembershipRequest_OWNER)
+	assert.Nil(t, err, "%+v", err)
+	assert.Equal(t, cordiumv1.Membership_Spec_OWNER, mem.Spec.Role)
+
+	mem, err = create(excluded, cordiumv1.CreateMembershipRequest_USER)
+	assert.Nil(t, err, "%+v", err)
+
+	mem.Spec.Role = cordiumv1.Membership_Spec_OWNER
+	_, err = srv.UpdateMembership(owner.Ctx(), mem)
+	assert.NotNil(t, err)
+	assert.True(t, grpcerr.IsUnauthorized(err), "%+v", err)
 }

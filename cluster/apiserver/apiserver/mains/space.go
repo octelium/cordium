@@ -29,6 +29,7 @@ import (
 	"github.com/octelium/cordium/cluster/common/ovutils"
 	"github.com/octelium/cordium/pkg/apiutils/ucordiumv1"
 	"github.com/octelium/octelium/apis/main/cordiumv1"
+	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/common"
@@ -36,7 +37,6 @@ import (
 	"github.com/octelium/octelium/cluster/common/apivalidation"
 	"github.com/octelium/octelium/cluster/common/grpcutils"
 	"github.com/octelium/octelium/cluster/common/urscsrv"
-	"github.com/octelium/octelium/cluster/common/userctx"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/octelium/octelium/pkg/grpcerr"
@@ -112,7 +112,7 @@ func (s *Server) CreateSpace(ctx context.Context, req *cordiumv1.Space) (*cordiu
 		},
 	}
 
-	canOwnSpace, err := s.canOwnSpace(ctx, item)
+	canOwnSpace, err := s.canOwnSpace(ctx, item, i.User)
 	if err != nil {
 		return nil, err
 	}
@@ -167,12 +167,8 @@ func (s *Server) CreateSpace(ctx context.Context, req *cordiumv1.Space) (*cordiu
 	return item, nil
 }
 
-func (s *Server) canOwnSpace(ctx context.Context, space *cordiumv1.Space) (bool, error) {
+func (s *Server) canOwnSpace(ctx context.Context, space *cordiumv1.Space, usr *corev1.User) (bool, error) {
 
-	usrCtx, err := commonw.GetUserCtx(ctx)
-	if err != nil {
-		return false, err
-	}
 	cc, err := s.octeliumC.CordiumV1Utils().GetClusterConfig(ctx)
 	if err != nil {
 		return false, serr.InternalWithErr(err)
@@ -182,10 +178,10 @@ func (s *Server) canOwnSpace(ctx context.Context, space *cordiumv1.Space) (bool,
 		return false, nil
 	}
 
-	return s.doCanOwnSpace(ctx, space, usrCtx, cc), nil
+	return s.doCanOwnSpace(ctx, space, usr, cc), nil
 }
 
-func (s *Server) doCanOwnSpace(ctx context.Context, space *cordiumv1.Space, usrCtx *userctx.UserCtx,
+func (s *Server) doCanOwnSpace(ctx context.Context, space *cordiumv1.Space, usr *corev1.User,
 	cc *cordiumv1.ClusterConfig) bool {
 
 	if len(cc.Spec.Space.Ownership.Rules) == 0 {
@@ -194,7 +190,7 @@ func (s *Server) doCanOwnSpace(ctx context.Context, space *cordiumv1.Space, usrC
 
 	reqCtxMap := map[string]any{
 		"ctx": map[string]any{
-			"user":  pbutils.MustConvertToMap(usrCtx.User),
+			"user":  pbutils.MustConvertToMap(usr),
 			"space": pbutils.MustConvertToMap(space),
 		},
 	}

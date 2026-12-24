@@ -157,7 +157,7 @@ func (s *Server) CreateMembership(ctx context.Context, req *cordiumv1.CreateMemb
 			return nil, err
 		}
 
-		canOwn, err := s.canOwnSpace(ctx, org)
+		canOwn, err := s.canOwnSpace(ctx, org, usr)
 		if err != nil {
 			return nil, err
 		}
@@ -228,7 +228,14 @@ func (s *Server) UpdateMembership(ctx context.Context, req *cordiumv1.Membership
 	itm.Spec.Role = req.Spec.Role
 
 	if itm.Spec.Role == cordiumv1.Membership_Spec_OWNER {
-		canOwn, err := s.canOwnSpace(ctx, spc)
+		usr, err := s.octeliumC.CoreC().GetUser(ctx, &rmetav1.GetOptions{
+			Uid: itm.Status.UserRef.Uid,
+		})
+		if err != nil {
+			return nil, serr.K8sNotFoundOrInternalWithErr(err)
+		}
+
+		canOwn, err := s.canOwnSpace(ctx, spc, usr)
 		if err != nil {
 			return nil, err
 		}
