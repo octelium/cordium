@@ -193,6 +193,14 @@ func Clone(ctx context.Context, o *CloneOpts) error {
 		return nil
 	}
 
+	if err := doClone(ctx, o); err != nil {
+		return err
+	}
+
+	return checkoutCloned(ctx, o)
+}
+
+func doClone(ctx context.Context, o *CloneOpts) error {
 	if _, err := exec.LookPath("git"); err == nil {
 		if err := cloneCmd(ctx, o); err == nil {
 			return nil
@@ -202,6 +210,55 @@ func Clone(ctx context.Context, o *CloneOpts) error {
 	}
 
 	return cloneEmbedded(ctx, o)
+}
+
+func checkoutCloned(ctx context.Context, o *CloneOpts) error {
+	if o.Repo.GetCloneOptions().GetCheckout() == "" {
+		return nil
+	}
+
+	if err := Checkout(ctx, o); err == nil {
+		return nil
+	}
+
+	if _, err := exec.LookPath("git"); err == nil {
+		if err := fetchCheckoutCmd(ctx, o); err == nil {
+			if err := Checkout(ctx, o); err == nil {
+				return nil
+			}
+		}
+	}
+
+	return Unshallow(ctx, o)
+}
+
+func fetchCheckoutCmd(ctx context.Context, o *CloneOpts) error {
+	ref := o.Repo.CloneOptions.Checkout
+
+	args := []string{"fetch"}
+	if !o.Repo.CloneOptions.DisableLazyUnshallow {
+		args = append(args, "--depth", "1")
+	}
+
+	var err error
+	for _, refSpec := range []string{
+		fmt.Sprintf("+refs/heads/%s:refs/remotes/origin/%s", ref, ref),
+		fmt.Sprintf("+refs/tags/%s:refs/tags/%s", ref, ref),
+		ref,
+	} {
+		var cmd *exec.Cmd
+		cmd, err = getGitCmd(ctx, o, append(slices.Clone(args), "--", "origin", refSpec)...)
+		if err != nil {
+			return err
+		}
+		cmd.Dir = o.Dir
+
+		if err = cmd.Run(); err == nil {
+			return nil
+		}
+	}
+
+	return err
 }
 
 func cloneCmd(ctx context.Context, o *CloneOpts) error {

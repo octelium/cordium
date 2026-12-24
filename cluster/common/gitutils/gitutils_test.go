@@ -484,3 +484,54 @@ func TestGitEmptyRequestsAndCancellation(t *testing.T) {
 	cancel()
 	assert.NotNil(t, Clone(ctx, &CloneOpts{Dir: filepath.Join(t.TempDir(), "clone"), Repo: &cordiumv1.Workspace_Spec_Repository{Url: url}}))
 }
+
+func TestLocalGitCloneCheckout(t *testing.T) {
+	url, commits := localGitRepository(t)
+	for _, tc := range []struct {
+		name    string
+		options *cordiumv1.Workspace_Spec_Repository_CloneOptions
+		head    plumbing.Hash
+		content string
+		count   int
+	}{
+		{name: "commit", options: &cordiumv1.Workspace_Spec_Repository_CloneOptions{Checkout: commits[0].String()}, head: commits[0], content: "version0", count: 2},
+		{name: "tag", options: &cordiumv1.Workspace_Spec_Repository_CloneOptions{Checkout: "v1.0.0"}, head: commits[0], content: "version0", count: 2},
+		{name: "branch", options: &cordiumv1.Workspace_Spec_Repository_CloneOptions{Checkout: "feature"}, head: commits[1], content: "version1", count: 2},
+		{name: "short commit", options: &cordiumv1.Workspace_Spec_Repository_CloneOptions{Checkout: commits[0].String()[:8]}, head: commits[0], content: "version0", count: 3},
+		{name: "single branch", options: &cordiumv1.Workspace_Spec_Repository_CloneOptions{Checkout: "feature", SingleBranch: true, DisableLazyUnshallow: true}, head: commits[1], content: "version1", count: 3},
+		{name: "no checkout", options: &cordiumv1.Workspace_Spec_Repository_CloneOptions{}, head: commits[2], content: "version2", count: 1},
+		{name: "invalid", options: &cordiumv1.Workspace_Spec_Repository_CloneOptions{Checkout: "invalid"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := &CloneOpts{Dir: filepath.Join(t.TempDir(), "clone"), Repo: &cordiumv1.Workspace_Spec_Repository{Url: url, CloneOptions: tc.options}}
+			err := Clone(t.Context(), opts)
+			if tc.content == "" {
+				assert.NotNil(t, err)
+				return
+			}
+			if !assert.Nil(t, err, "%+v", err) {
+				return
+			}
+			repo, err := git.PlainOpen(opts.Dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			head, err := repo.Head()
+			if err != nil {
+				t.Fatal(err)
+			}
+			assert.Equal(t, tc.head, head.Hash())
+			content, err := os.ReadFile(filepath.Join(opts.Dir, "file.txt"))
+			assert.Nil(t, err)
+			assert.Equal(t, tc.content, string(content))
+			iter, err := repo.CommitObjects()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer iter.Close()
+			count := 0
+			assert.Nil(t, iter.ForEach(func(*object.Commit) error { count++; return nil }))
+			assert.Equal(t, tc.count, count)
+		})
+	}
+}
