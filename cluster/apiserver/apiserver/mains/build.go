@@ -20,9 +20,8 @@ import (
 	"context"
 	"fmt"
 
-	"slices"
-
 	"github.com/octelium/cordium/cluster/apiserver/apiserver/commonw"
+	"github.com/octelium/cordium/pkg/apiutils/ucordiumv1"
 	"github.com/octelium/octelium/apis/main/cordiumv1"
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
@@ -33,6 +32,7 @@ import (
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/octelium/octelium/pkg/grpcerr"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
+	"go.uber.org/zap"
 )
 
 func (s *Server) BuildTemplate(ctx context.Context, req *cordiumv1.BuildTemplateRequest) (*cordiumv1.Template, error) {
@@ -74,12 +74,20 @@ func (s *Server) BuildTemplate(ctx context.Context, req *cordiumv1.BuildTemplate
 		return nil, err
 	}
 
-	prebuild, err := s.getOrCreateBuild(ctx, req, tmpl)
-	if err != nil {
+	var ret *cordiumv1.Template
+	if err := retryOnResourceChanged(ctx, func() error {
+		tmpl, err := s.octeliumC.CordiumC().GetTemplate(ctx, &rmetav1.GetOptions{Uid: tmpl.Metadata.Uid})
+		if err != nil {
+			return serr.K8sNotFoundOrInternalWithErr(err)
+		}
+
+		ret, err = s.getOrCreateBuild(ctx, req, tmpl)
+		return err
+	}); err != nil {
 		return nil, err
 	}
 
-	return prebuild, nil
+	return ret, nil
 }
 
 func (s *Server) CancelBuildTemplate(ctx context.Context, req *cordiumv1.CancelBuildTemplateRequest) (*cordiumv1.Template, error) {
@@ -104,11 +112,116 @@ func (s *Server) CancelBuildTemplate(ctx context.Context, req *cordiumv1.CancelB
 		return nil, err
 	}
 
-	if tmpl.Status.GetBuildInfo().GetCurrentRunningBuildID() == "" {
-		return tmpl, nil
+	var ret *cordiumv1.Template
+	if err := retryOnResourceChanged(ctx, func() error {
+		tmpl, err := s.octeliumC.CordiumC().GetTemplate(ctx, &rmetav1.GetOptions{Uid: tmpl.Metadata.Uid})
+		if err != nil {
+			return serr.K8sNotFoundOrInternalWithErr(err)
+		}
+
+		runID := tmpl.Status.GetBuildInfo().GetCurrentRunningBuildID()
+		if runID == "" {
+			ret = tmpl
+			return nil
+		}
+
+		if err := s.doCancelBuild(ctx, tmpl, runID); err != nil {
+			return err
+		}
+
+		ret, err = s.octeliumC.CordiumC().UpdateTemplate(ctx, tmpl)
+		if err != nil {
+			return serr.InternalWithErr(err)
+		}
+
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 
-	if err := s.doCancelBuild(ctx, tmpl); err != nil {
+	return ret, nil
+}
+
+func (s *Server) doCancelBuild(ctx context.Context, tmpl *cordiumv1.Template, runID string) error {
+	if runID == "" {
+		return nil
+	}
+
+	if err := s.doStopBuildWorkspace(ctx, tmpl, runID); err != nil {
+		return err
+	}
+
+	if bld := getBuildByID(tmpl, runID); bld != nil {
+		bld.IsCanceled = true
+	}
+
+	setBuildFailed(tmpl, runID)
+
+	return nil
+}
+
+func (s *Server) doStopBuildWorkspace(ctx context.Context, tmpl *cordiumv1.Template, runID string) error {
+	return retryOnResourceChanged(ctx, func() error {
+		ws, err := s.octeliumC.CordiumC().GetWorkspace(ctx, &rmetav1.GetOptions{
+			Name: getBuildWorkspaceName(tmpl, runID),
+		})
+		if err != nil {
+			if grpcerr.IsNotFound(err) {
+				return nil
+			}
+			return grpcutils.InternalWithErr(err)
+		}
+
+		if ucordiumv1.ToWorkspace(ws).IsStoppingOrStopped() {
+			return nil
+		}
+
+		ws.Status.State = cordiumv1.Workspace_Status_STOPPING_REQUEST
+		ws.Status.StoppingReason = cordiumv1.Workspace_Status_STOPPING_REASON_API
+
+		if _, err := s.octeliumC.CordiumC().UpdateWorkspace(ctx, ws); err != nil {
+			return serr.InternalWithErr(err)
+		}
+
+		return nil
+	})
+}
+
+func getBuildWorkspaceName(tmpl *cordiumv1.Template, runID string) string {
+	return fmt.Sprintf("build-%s-%s", tmpl.Metadata.Uid, runID)
+}
+
+func getBuildByID(tmpl *cordiumv1.Template, runID string) *cordiumv1.Template_Status_BuildInfo_Build {
+	for _, bld := range tmpl.Status.GetBuildInfo().GetBuilds() {
+		if bld.Id == runID {
+			return bld
+		}
+	}
+
+	return nil
+}
+
+func setBuildFailed(tmpl *cordiumv1.Template, runID string) {
+	if bld := getBuildByID(tmpl, runID); bld != nil {
+		bld.State = cordiumv1.Template_Status_BuildInfo_Build_STATE_FAILED
+		bld.DoneAt = pbutils.Now()
+	}
+
+	if tmpl.Status.GetBuildInfo().GetCurrentRunningBuildID() == runID {
+		tmpl.Status.BuildInfo.CurrentRunningBuildID = ""
+	}
+}
+
+func (s *Server) getOrCreateBuild(ctx context.Context, req *cordiumv1.BuildTemplateRequest, tmpl *cordiumv1.Template) (*cordiumv1.Template, error) {
+
+	prevRunID := tmpl.Status.GetBuildInfo().GetCurrentRunningBuildID()
+
+	ws, err := s.newBuildRun(ctx, req, tmpl)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := s.doCancelBuild(ctx, tmpl, prevRunID); err != nil {
 		return nil, err
 	}
 
@@ -117,68 +230,34 @@ func (s *Server) CancelBuildTemplate(ctx context.Context, req *cordiumv1.CancelB
 		return nil, serr.InternalWithErr(err)
 	}
 
+	if _, err := s.octeliumC.CordiumC().CreateWorkspace(ctx, ws); err != nil {
+		if err := s.undoBuildRun(context.WithoutCancel(ctx), tmpl); err != nil {
+			zap.L().Error("Could not undo the build run",
+				zap.String("template", tmpl.Metadata.Name), zap.Error(err))
+		}
+		return nil, serr.InternalWithErr(err)
+	}
+
 	return tmpl, nil
 }
 
-func (s *Server) doCancelBuild(ctx context.Context, tmpl *cordiumv1.Template) error {
-	if tmpl.Status.GetBuildInfo().GetCurrentRunningBuildID() == "" {
-		return nil
-	}
+func (s *Server) undoBuildRun(ctx context.Context, tmpl *cordiumv1.Template) error {
+	runID := tmpl.Status.BuildInfo.CurrentRunningBuildID
 
-	ws, err := s.octeliumC.CordiumC().GetWorkspace(ctx, &rmetav1.GetOptions{
-		Name: fmt.Sprintf("build-%s-%s", tmpl.Metadata.Uid, tmpl.Status.BuildInfo.CurrentRunningBuildID),
+	return retryOnResourceChanged(ctx, func() error {
+		cur, err := s.octeliumC.CordiumC().GetTemplate(ctx, &rmetav1.GetOptions{Uid: tmpl.Metadata.Uid})
+		if err != nil {
+			return err
+		}
+
+		setBuildFailed(cur, runID)
+
+		_, err = s.octeliumC.CordiumC().UpdateTemplate(ctx, cur)
+		return err
 	})
-	if err != nil {
-		if grpcerr.IsNotFound(err) {
-			return nil
-		}
-		return grpcutils.InternalWithErr(err)
-	}
-
-	ws.Status.State = cordiumv1.Workspace_Status_STOPPING_REQUEST
-	ws.Status.StoppingReason = cordiumv1.Workspace_Status_STOPPING_REASON_API
-
-	if tmpl.Status.BuildInfo != nil {
-		if idx := slices.IndexFunc(tmpl.Status.BuildInfo.Builds, func(t *cordiumv1.Template_Status_BuildInfo_Build) bool {
-			return t.Id == tmpl.Status.BuildInfo.CurrentRunningBuildID
-		}); idx >= 0 {
-			bld := tmpl.Status.BuildInfo.Builds[idx]
-			bld.IsCanceled = true
-			bld.State = cordiumv1.Template_Status_BuildInfo_Build_STATE_FAILED
-			bld.DoneAt = pbutils.Now()
-		}
-	}
-
-	tmpl.Status.BuildInfo.CurrentRunningBuildID = ""
-
-	_, err = s.octeliumC.CordiumC().UpdateWorkspace(ctx, ws)
-	if err != nil {
-		return serr.InternalWithErr(err)
-	}
-
-	return nil
 }
 
-func (s *Server) getOrCreateBuild(ctx context.Context, req *cordiumv1.BuildTemplateRequest, tmpl *cordiumv1.Template) (*cordiumv1.Template, error) {
-
-	var err error
-	if err := s.doCancelBuild(ctx, tmpl); err != nil {
-		return nil, err
-	}
-
-	if err := s.createBuildRun(ctx, req, tmpl); err != nil {
-		return nil, err
-	}
-
-	tmpl, err = s.octeliumC.CordiumC().UpdateTemplate(ctx, tmpl)
-	if err != nil {
-		return nil, grpcutils.InternalWithErr(err)
-	}
-
-	return tmpl, nil
-}
-
-func (s *Server) createBuildRun(ctx context.Context, req *cordiumv1.BuildTemplateRequest, tmpl *cordiumv1.Template) error {
+func (s *Server) newBuildRun(ctx context.Context, req *cordiumv1.BuildTemplateRequest, tmpl *cordiumv1.Template) (*cordiumv1.Workspace, error) {
 
 	maxLen := 1000
 	runID := utilrand.GetRandomStringCanonical(6)
@@ -202,23 +281,23 @@ func (s *Server) createBuildRun(ctx context.Context, req *cordiumv1.BuildTemplat
 
 	cco, err := s.octeliumC.CordiumV1Utils().GetClusterConfig(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	i, err := commonw.GetUserCtx(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	if err := s.checkIfCanStartWorkspace(ctx, i, cco); err != nil {
-		return err
+		return nil, err
 	}
 
 	now := pbutils.Now()
 
 	wsReq := &cordiumv1.Workspace{
 		Metadata: &metav1.Metadata{
-			Name:           fmt.Sprintf("build-%s-%s", tmpl.Metadata.Uid, runID),
+			Name:           getBuildWorkspaceName(tmpl, runID),
 			IsSystemHidden: true,
 			IsUserHidden:   true,
 			SystemLabels: map[string]string{
@@ -243,29 +322,24 @@ func (s *Server) createBuildRun(ctx context.Context, req *cordiumv1.BuildTemplat
 
 	org, err := s.octeliumC.CordiumC().GetSpace(ctx, apivalidation.ObjectReferenceToRGetOptions(tmpl.Status.SpaceRef))
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	if err := s.setWorkspaceLimit(ctx, wsReq, org, cco); err != nil {
-		return grpcutils.InternalWithErr(err)
+		return nil, grpcutils.InternalWithErr(err)
 	}
 
 	region, err := s.chooseRegion(ctx, wsReq, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	cc, err := s.octeliumC.CoreV1Utils().GetClusterConfig(ctx)
 	if err != nil {
-		return serr.InternalWithErr(err)
+		return nil, serr.InternalWithErr(err)
 	}
 
 	wsReq.Status.RegionRef = umetav1.GetObjectReference(region)
 	wsReq.Status.Hostname = commonw.GetWorkspaceHostname(wsReq.Metadata.Name, region, cc)
 
-	_, err = s.octeliumC.CordiumC().CreateWorkspace(ctx, wsReq)
-	if err != nil {
-		return serr.InternalWithErr(err)
-	}
-
-	return nil
+	return wsReq, nil
 }
