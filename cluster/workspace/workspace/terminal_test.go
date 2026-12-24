@@ -732,6 +732,11 @@ func newTestTerminalServer(t *testing.T) *Server {
 
 	ret := &Server{
 		initReq: &ccordiumv1.PrepareRequest{},
+		ws: &cordiumv1.Workspace{
+			Metadata: &metav1.Metadata{
+				Name: wsutils.GenWorkspaceName(),
+			},
+		},
 		userInfo: &userInfo{
 			name:    usr.Username,
 			homeDir: usr.HomeDir,
