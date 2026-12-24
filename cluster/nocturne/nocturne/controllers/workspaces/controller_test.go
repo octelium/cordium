@@ -301,8 +301,18 @@ func TestResumeWorkspace(t *testing.T) {
 }
 
 func startTestSupervisor(t *testing.T, srv ccordiumv1.WorkspaceSupervisorServiceServer) {
-	lis, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", suputils.GetWorkspaceSupPort()))
-	assert.Nil(t, err)
+	var lis net.Listener
+	var err error
+	for range 100 {
+		lis, err = net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", suputils.GetWorkspaceSupPort()))
+		if err == nil {
+			break
+		}
+		time.Sleep(1 * time.Second)
+	}
+	if err != nil {
+		t.Fatalf("Could not listen: %+v", err)
+	}
 
 	grpcSrv := grpc.NewServer()
 	ccordiumv1.RegisterWorkspaceSupervisorServiceServer(grpcSrv, srv)
