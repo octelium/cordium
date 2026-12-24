@@ -328,27 +328,23 @@ func (c *Controller) stopWorkspace(ctx context.Context, ws *cordiumv1.Workspace)
 			zap.L().Warn("Could not delete k8s resources after shutdown call fail", zap.Error(err))
 		}
 
-		ws.Status.LastState = ws.Status.State
-
-		ws.Status.SessionRef = nil
-		if ws.Status.RegionRef != nil {
-			ws.Status.LastRegionRef = ws.Status.RegionRef
-		}
-		ws.Status.RegionRef = nil
-		ws.Status.LastStoppedAt = pbutils.Now()
-		ws.Status.State = cordiumv1.Workspace_Status_STOPPED
-		ws.Status.Hostname = ""
-
-		if run := ucordiumv1.ToWorkspace(ws).GetCurrentRun(); run != nil {
-			run.StoppedAt = ws.Status.LastStoppedAt
-		}
-
-		ws, err = c.octeliumC.CordiumC().UpdateWorkspace(ctx, ws)
-		if err != nil {
-			if grpcerr.IsNotFound(err) {
-				return nil
+		var isNewRun bool
+		if err := c.updateWorkspace(ctx, ws.Metadata.Uid, func(cur *cordiumv1.Workspace) bool {
+			isNewRun = cur.Status.GetRun().GetId() != ws.Status.GetRun().GetId()
+			if isNewRun || ucordiumv1.ToWorkspace(cur).IsStopped() {
+				return false
 			}
+
+			setWorkspaceState(cur, cordiumv1.Workspace_Status_STOPPED)
+			return true
+		}); err != nil {
 			return err
+		}
+
+		if isNewRun {
+			zap.L().Debug("The Workspace has already started a new run. Nothing to be done",
+				zap.String("uid", ws.Metadata.Uid), zap.String("name", ws.Metadata.Name))
+			return nil
 		}
 
 		if watcher := c.getWatcher(ws.Metadata.Uid); watcher != nil {
@@ -375,48 +371,90 @@ func (c *Controller) stopWorkspace(ctx context.Context, ws *cordiumv1.Workspace)
 	return nil
 }
 
+func setWorkspaceState(ws *cordiumv1.Workspace, state cordiumv1.Workspace_Status_State) {
+	ws.Status.LastState = ws.Status.State
+	ws.Status.State = state
+	ws.Status.LastStateSetAt = ws.Status.CurrentStateSetAt
+	ws.Status.CurrentStateSetAt = pbutils.Now()
+
+	if state != cordiumv1.Workspace_Status_STOPPED {
+		return
+	}
+
+	ws.Status.SessionRef = nil
+	if ws.Status.RegionRef != nil {
+		ws.Status.LastRegionRef = ws.Status.RegionRef
+	}
+	ws.Status.RegionRef = nil
+	ws.Status.LastStoppedAt = ws.Status.CurrentStateSetAt
+	ws.Status.Hostname = ""
+
+	if run := ucordiumv1.ToWorkspace(ws).GetCurrentRun(); run != nil {
+		run.StoppedAt = ws.Status.LastStoppedAt
+	}
+}
+
+func (c *Controller) updateWorkspace(ctx context.Context,
+	uid string, fn func(ws *cordiumv1.Workspace) bool) error {
+
+	for i := 0; i < maxUpdateStatusAttempts; i++ {
+		ws, err := c.octeliumC.CordiumC().GetWorkspace(ctx, &rmetav1.GetOptions{Uid: uid})
+		if err != nil {
+			if grpcerr.IsNotFound(err) {
+				return nil
+			}
+			return err
+		}
+
+		if !fn(ws) {
+			return nil
+		}
+
+		_, err = c.octeliumC.CordiumC().UpdateWorkspace(ctx, ws)
+		if err == nil || grpcerr.IsNotFound(err) {
+			return nil
+		}
+
+		if !grpcerr.IsResourceChanged(err) {
+			return err
+		}
+
+		zap.L().Debug("Could not update the Workspace due to resource change. Trying again...",
+			zap.String("name", ws.Metadata.Name))
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+
+	return errors.Errorf("Could not update the Workspace after too many attempts")
+}
+
 func (c *Controller) setWorkspaceStartFailure(ctx context.Context,
 	ws *cordiumv1.Workspace, failure *cordiumv1.Workspace_Status_Failure) error {
 
 	zap.L().Warn("The Workspace cannot be started",
 		zap.String("name", ws.Metadata.Name), zap.Any("failure", failure))
 
-	cur, err := c.octeliumC.CordiumC().GetWorkspace(ctx, &rmetav1.GetOptions{
-		Uid: ws.Metadata.Uid,
-	})
-	if err != nil {
-		if grpcerr.IsNotFound(err) {
-			return nil
+	var sessionRef *metav1.ObjectReference
+
+	if err := c.updateWorkspace(ctx, ws.Metadata.Uid, func(cur *cordiumv1.Workspace) bool {
+		if cur.Status.SessionRef != nil {
+			sessionRef = cur.Status.SessionRef
 		}
-		return err
-	}
 
-	sessionRef := cur.Status.SessionRef
+		setWorkspaceState(cur, cordiumv1.Workspace_Status_STOPPED)
+		cur.Status.Failure = failure
+		cur.Status.StoppingReason = cordiumv1.Workspace_Status_STOPPING_REASON_ERROR
 
-	cur.Status.Failure = failure
-	cur.Status.LastState = cur.Status.State
-	cur.Status.State = cordiumv1.Workspace_Status_STOPPED
-	cur.Status.LastStateSetAt = cur.Status.CurrentStateSetAt
-	cur.Status.CurrentStateSetAt = pbutils.Now()
-	cur.Status.LastStoppedAt = cur.Status.CurrentStateSetAt
-	cur.Status.StoppingReason = cordiumv1.Workspace_Status_STOPPING_REASON_ERROR
-	cur.Status.SessionRef = nil
-	cur.Status.Hostname = ""
-
-	if cur.Status.RegionRef != nil {
-		cur.Status.LastRegionRef = cur.Status.RegionRef
-	}
-	cur.Status.RegionRef = nil
-
-	if run := ucordiumv1.ToWorkspace(cur).GetCurrentRun(); run != nil {
-		run.Failure = failure
-		run.StoppedAt = cur.Status.LastStoppedAt
-	}
-
-	if _, err := c.octeliumC.CordiumC().UpdateWorkspace(ctx, cur); err != nil {
-		if grpcerr.IsNotFound(err) {
-			return nil
+		if run := ucordiumv1.ToWorkspace(cur).GetCurrentRun(); run != nil {
+			run.Failure = failure
 		}
+
+		return true
+	}); err != nil {
 		return err
 	}
 

@@ -485,11 +485,7 @@ func (c *statusWatcher) doUpdateStatusOnce(ctx context.Context, st cordiumv1.Wor
 	zap.L().Debug("status watcher setting state", zap.String("name", c.name),
 		zap.String("state", st.String()))
 
-	ws.Status.LastState = ws.Status.State
-	ws.Status.State = state
-
-	ws.Status.LastStateSetAt = ws.Status.CurrentStateSetAt
-	ws.Status.CurrentStateSetAt = pbutils.Now()
+	setWorkspaceState(ws, state)
 
 	switch state {
 	case cordiumv1.Workspace_Status_RUNNING:
@@ -510,18 +506,6 @@ func (c *statusWatcher) doUpdateStatusOnce(ctx context.Context, st cordiumv1.Wor
 					Seconds: curSeconds,
 				},
 			}
-		}
-	case cordiumv1.Workspace_Status_STOPPED:
-		ws.Status.SessionRef = nil
-		if ws.Status.RegionRef != nil {
-			ws.Status.LastRegionRef = ws.Status.RegionRef
-		}
-		ws.Status.RegionRef = nil
-		ws.Status.LastStoppedAt = ws.Status.CurrentStateSetAt
-		ws.Status.State = cordiumv1.Workspace_Status_STOPPED
-		ws.Status.Hostname = ""
-		if run := ucordiumv1.ToWorkspace(ws).GetCurrentRun(); run != nil {
-			run.StoppedAt = ws.Status.LastStoppedAt
 		}
 	}
 

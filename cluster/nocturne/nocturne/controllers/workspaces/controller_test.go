@@ -17,6 +17,7 @@
 package controller
 
 import (
+	"fmt"
 	"net"
 	"testing"
 	"time"
@@ -24,10 +25,12 @@ import (
 	"context"
 
 	snapshotclientfake "github.com/kubernetes-csi/external-snapshotter/client/v8/clientset/versioned/fake"
+	"github.com/octelium/cordium/cluster/common/suputils"
 	otests "github.com/octelium/cordium/cluster/common/tests"
 	"github.com/octelium/cordium/cluster/common/wsutils"
 	"github.com/octelium/cordium/cluster/supervisor/supervisor"
 	wssrv "github.com/octelium/cordium/cluster/workspace/workspace"
+	"github.com/octelium/octelium/apis/cluster/ccordiumv1"
 	"github.com/octelium/octelium/apis/main/cordiumv1"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
@@ -41,6 +44,7 @@ import (
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/stretchr/testify/assert"
 	"golang.org/x/crypto/ssh"
+	"google.golang.org/grpc"
 )
 
 type testClient struct {
@@ -280,6 +284,114 @@ func TestResumeWorkspace(t *testing.T) {
 
 		wtchr := ctl.getWatcher(ws.Metadata.Uid)
 		assert.NotNil(t, wtchr)
+
+		err = wtchr.detach()
+		assert.Nil(t, err)
+	})
+
+	ctl.WaitUntilAllWatchersClosed()
+}
+
+func startUnavailableSupervisor(t *testing.T) {
+	lis, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", suputils.GetWorkspaceSupPort()))
+	assert.Nil(t, err)
+
+	grpcSrv := grpc.NewServer()
+	ccordiumv1.RegisterWorkspaceSupervisorServiceServer(grpcSrv,
+		&ccordiumv1.UnimplementedWorkspaceSupervisorServiceServer{})
+	go grpcSrv.Serve(lis)
+	t.Cleanup(grpcSrv.Stop)
+}
+
+func TestStopWorkspaceStaleObject(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tst, err := otests.Initialize(nil)
+	assert.Nil(t, err, "%+v", err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	fakeC := tst.C
+
+	startUnavailableSupervisor(t)
+
+	regionRef := &metav1.ObjectReference{
+		Name: utilrand.GetRandomStringCanonical(8),
+		Uid:  vutils.UUIDv4(),
+	}
+
+	ctl := newTestController(ctx, t, fakeC, regionRef)
+
+	createWorkspace := func() *cordiumv1.Workspace {
+		ws, err := fakeC.OcteliumC.CordiumC().CreateWorkspace(ctx, &cordiumv1.Workspace{
+			Metadata: &metav1.Metadata{
+				Name: wsutils.GenWorkspaceName(),
+			},
+			Spec: &cordiumv1.Workspace_Spec{},
+			Status: &cordiumv1.Workspace_Status{
+				State:             cordiumv1.Workspace_Status_STOPPING_REQUEST,
+				CurrentStateSetAt: pbutils.Timestamp(time.Now().Add(-time.Hour)),
+				RegionRef:         regionRef,
+				Hostname:          "ws.example.com",
+				Run: &cordiumv1.Workspace_Status_Run{
+					Id: utilrand.GetRandomStringCanonical(8),
+				},
+			},
+		})
+		assert.Nil(t, err)
+		return ws
+	}
+
+	t.Run("a concurrently changed Workspace is stopped", func(t *testing.T) {
+		ws := createWorkspace()
+		evt := pbutils.Clone(ws).(*cordiumv1.Workspace)
+
+		ws.Status.LastActivityAt = pbutils.Now()
+		_, err := fakeC.OcteliumC.CordiumC().UpdateWorkspace(ctx, ws)
+		assert.Nil(t, err)
+
+		evtOrig := pbutils.Clone(evt).(*cordiumv1.Workspace)
+		err = ctl.stopWorkspace(ctx, evt)
+		assert.Nil(t, err, "%+v", err)
+		assert.True(t, pbutils.IsEqual(evtOrig, evt))
+
+		cur, err := fakeC.OcteliumC.CordiumC().GetWorkspace(ctx, &rmetav1.GetOptions{Uid: ws.Metadata.Uid})
+		assert.Nil(t, err)
+		assert.Equal(t, cordiumv1.Workspace_Status_STOPPED, cur.Status.State)
+		assert.Equal(t, cordiumv1.Workspace_Status_STOPPING_REQUEST, cur.Status.LastState)
+		assert.Nil(t, cur.Status.RegionRef)
+		assert.Equal(t, regionRef.Uid, cur.Status.LastRegionRef.Uid)
+		assert.Empty(t, cur.Status.Hostname)
+		assert.True(t, cur.Status.LastStoppedAt.IsValid())
+		assert.True(t, pbutils.IsEqual(cur.Status.LastStoppedAt, cur.Status.CurrentStateSetAt))
+		assert.True(t, pbutils.IsEqual(cur.Status.LastStoppedAt, cur.Status.Run.StoppedAt))
+		assert.True(t, pbutils.IsEqual(evt.Status.CurrentStateSetAt, cur.Status.LastStateSetAt))
+	})
+
+	t.Run("a newer run is not stopped", func(t *testing.T) {
+		ws := createWorkspace()
+		evt := pbutils.Clone(ws).(*cordiumv1.Workspace)
+
+		ws.Status.State = cordiumv1.Workspace_Status_INIT_REQUEST
+		ws.Status.Run = &cordiumv1.Workspace_Status_Run{
+			Id: utilrand.GetRandomStringCanonical(8),
+		}
+		ws, err := fakeC.OcteliumC.CordiumC().UpdateWorkspace(ctx, ws)
+		assert.Nil(t, err)
+
+		wtchr, err := ctl.setWatcher(ws, false)
+		assert.Nil(t, err)
+
+		err = ctl.stopWorkspace(ctx, evt)
+		assert.Nil(t, err, "%+v", err)
+		assert.Equal(t, wtchr, ctl.getWatcher(ws.Metadata.Uid))
+
+		time.Sleep(1 * time.Second)
+
+		cur, err := fakeC.OcteliumC.CordiumC().GetWorkspace(ctx, &rmetav1.GetOptions{Uid: ws.Metadata.Uid})
+		assert.Nil(t, err)
+		assert.Equal(t, ws.Metadata.ResourceVersion, cur.Metadata.ResourceVersion)
 
 		err = wtchr.detach()
 		assert.Nil(t, err)
