@@ -408,7 +408,7 @@ func (g *Genesis) setInitClusterCertificate(ctx context.Context, region *corev1.
 
 	crt := &corev1.Secret{
 		Metadata: &metav1.Metadata{
-			Name:           "crt-svc-default-cordium",
+			Name:           fmt.Sprintf("crt-svc-%s-cordium", region.Metadata.Name),
 			IsSystem:       true,
 			IsSystemHidden: true,
 			IsUserHidden:   true,

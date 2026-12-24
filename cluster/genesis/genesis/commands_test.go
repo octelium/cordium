@@ -94,7 +94,7 @@ func TestPackageCommandsWithLegacyAndBoundClusters(t *testing.T) {
 			key, err := tst.C.OcteliumC.CordiumC().GetSecret(t.Context(), &rmetav1.GetOptions{Name: "sys:ws-tunnel-wgkey"})
 			require.NoError(t, err)
 			require.NoError(t, g.RunInit(t.Context(), nil))
-			certificate, err := tst.C.OcteliumC.CoreC().GetSecret(t.Context(), &rmetav1.GetOptions{Name: "crt-svc-default-cordium"})
+			certificate, err := tst.C.OcteliumC.CoreC().GetSecret(t.Context(), &rmetav1.GetOptions{Name: fmt.Sprintf("crt-svc-%s-cordium", region.Metadata.Name)})
 			require.NoError(t, err)
 			portal, err := tst.C.OcteliumC.CoreC().GetService(t.Context(), &rmetav1.GetOptions{Name: fmt.Sprintf("%s.cordium", region.Metadata.Name)})
 			require.NoError(t, err)
