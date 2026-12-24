@@ -25,13 +25,16 @@ import (
 	"io/fs"
 	"mime"
 	"net/http"
-	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/PuerkitoBio/goquery"
 	"github.com/gorilla/websocket"
 	"github.com/octelium/cordium/cluster/portal/portal/middlewares"
+	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/cluster/common/vutils"
+	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
@@ -239,27 +242,28 @@ func (s *Server) initWebSocketConn(w http.ResponseWriter, r *http.Request) (*web
 		ReadBufferSize:  1024,
 		WriteBufferSize: 1024,
 		CheckOrigin: func(r *http.Request) bool {
-			hdr := r.Header.Get("X-Octelium-Origin")
-			if hdr == "" {
-				return false
-			}
-			u, err := url.ParseRequestURI(hdr)
-			if err != nil {
-				return false
-			}
-			return isClusterDomain(u.Hostname(), s.clusterDomain)
+			return s.isPortalOrigin(r.Header.Get("X-Octelium-Origin"))
 		},
 	}
 
 	return upgrader.Upgrade(w, r, nil)
 }
 
-func isClusterDomain(host, domain string) bool {
-	if host == "" || domain == "" {
-		return false
+func (s *Server) isPortalOrigin(origin string) bool {
+	return slices.Contains(s.origins, strings.ToLower(origin))
+}
+
+func getPortalOrigins(svc *corev1.Service, domain string) []string {
+	ret := []string{
+		strings.ToLower(fmt.Sprintf("https://%s", vutils.GetServicePublicFQDN(svc, domain))),
 	}
 
-	return host == domain || strings.HasSuffix(host, fmt.Sprintf(".%s", domain))
+	if ucorev1.ToService(svc).Name() == "default" {
+		ret = append(ret,
+			strings.ToLower(fmt.Sprintf("https://%s.%s", svc.Status.NamespaceRef.Name, domain)))
+	}
+
+	return ret
 }
 
 func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {

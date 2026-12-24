@@ -28,28 +28,85 @@ import (
 	"time"
 
 	"github.com/PuerkitoBio/goquery"
+	"github.com/gorilla/websocket"
+	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/stretchr/testify/assert"
 )
 
-func TestIsClusterDomain(t *testing.T) {
+func TestGetPortalOrigins(t *testing.T) {
 	type tstCase struct {
-		host   string
-		domain string
-		valid  bool
+		name    string
+		ns      string
+		domain  string
+		origins []string
 	}
 
 	for _, tst := range []tstCase{
-		{host: "example.com", domain: "example.com", valid: true},
-		{host: "cordium.example.com", domain: "example.com", valid: true},
-		{host: "port-3000.cordium.example.com", domain: "example.com", valid: true},
-		{host: "evil-example.com", domain: "example.com", valid: false},
-		{host: "notexample.com", domain: "example.com", valid: false},
-		{host: "example.com.evil.org", domain: "example.com", valid: false},
-		{host: "", domain: "example.com", valid: false},
-		{host: "example.com", domain: "", valid: false},
+		{
+			name:   "default.cordium",
+			ns:     "cordium",
+			domain: "example.com",
+			origins: []string{
+				"https://default.cordium.example.com",
+				"https://cordium.example.com",
+			},
+		},
+		{
+			name:   "default.cordium",
+			ns:     "cordium",
+			domain: "EXAMPLE.com",
+			origins: []string{
+				"https://default.cordium.example.com",
+				"https://cordium.example.com",
+			},
+		},
+		{
+			name:    "us.cordium",
+			ns:      "cordium",
+			domain:  "example.com",
+			origins: []string{"https://us.cordium.example.com"},
+		},
 	} {
-		assert.Equal(t, tst.valid, isClusterDomain(tst.host, tst.domain),
-			"host: %s domain: %s", tst.host, tst.domain)
+		assert.Equal(t, tst.origins, getPortalOrigins(&corev1.Service{
+			Metadata: &metav1.Metadata{Name: tst.name},
+			Status: &corev1.Service_Status{
+				NamespaceRef: &metav1.ObjectReference{Name: tst.ns},
+			},
+		}, tst.domain), "name: %s domain: %s", tst.name, tst.domain)
+	}
+}
+
+func TestHandleConnectOrigin(t *testing.T) {
+	s := newTestConnectSrv(t)
+
+	for _, origin := range []string{
+		"https://cordium.example.com",
+		"https://CORDIUM.example.com",
+	} {
+		conn, _, err := s.dial(origin)
+		assert.Nil(t, err, "origin: %s", origin)
+		conn.Close()
+	}
+
+	for _, origin := range []string{
+		"",
+		"null",
+		"https://example.com",
+		"https://abc.cordium.example.com",
+		"https://port_3000_abc.cordium.example.com",
+		"https://api_abc.cordium.example.com",
+		"https://abc.us.cordium.example.com",
+		"https://cordium.example.com.evil.org",
+		"https://evil-cordium.example.com",
+		"https://cordium.example.com@evil.org",
+		"https://cordium.example.com:8443",
+		"https://cordium.example.com/",
+		"http://cordium.example.com",
+	} {
+		_, resp, err := s.dial(origin)
+		assert.ErrorIs(t, err, websocket.ErrBadHandshake, "origin: %s", origin)
+		assert.Equal(t, http.StatusForbidden, resp.StatusCode, "origin: %s", origin)
 	}
 }
 

@@ -105,6 +105,7 @@ func newTestConnectSrv(t *testing.T) *testConnectSrv {
 	ret := &testConnectSrv{
 		srv: &Server{
 			clusterDomain: "example.com",
+			origins:       []string{"https://cordium.example.com"},
 			supClientMap:  suputils.NewSupervisorCtxMap(newRef()),
 			tunnelSrv:     &tunnelSrv{},
 		},
@@ -137,6 +138,12 @@ func (s *testConnectSrv) len() int {
 	return len(s.srv.dctxMap.dctxMap)
 }
 
+func (s *testConnectSrv) dial(origin string) (*websocket.Conn, *http.Response, error) {
+	return websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(s.httpSrv.URL, "http"), http.Header{
+		"X-Octelium-Origin": []string{origin},
+	})
+}
+
 func (s *testConnectSrv) connect(t *testing.T, readBufferSize int) *websocket.Conn {
 	count := s.len()
 
@@ -153,7 +160,7 @@ func (s *testConnectSrv) connect(t *testing.T, readBufferSize int) *websocket.Co
 		},
 	}
 	ret, _, err := dialer.Dial("ws"+strings.TrimPrefix(s.httpSrv.URL, "http"), http.Header{
-		"X-Octelium-Origin": []string{"https://example.com"},
+		"X-Octelium-Origin": []string{"https://cordium.example.com"},
 	})
 	assert.Nil(t, err)
 	t.Cleanup(func() {

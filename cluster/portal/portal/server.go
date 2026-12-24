@@ -69,6 +69,7 @@ type Server struct {
 	// workspaceMap *workspaceMap
 
 	rootURL      string
+	origins      []string
 	supClientMap *suputils.SupervisorCMap
 }
 
@@ -126,6 +127,7 @@ func newServer(ctx context.Context, octeliumC octeliumc.ClientInterface) (*Serve
 	}
 
 	ret.rootURL = fmt.Sprintf("https://%s", vutils.GetServicePublicFQDN(svc, ret.clusterDomain))
+	ret.origins = getPortalOrigins(svc, ret.clusterDomain)
 
 	return ret, nil
 }

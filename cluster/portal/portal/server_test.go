@@ -17,7 +17,6 @@
 package portal
 
 import (
-	"fmt"
 	"net/http"
 	"os"
 	"testing"
@@ -194,8 +193,7 @@ func TestServer(t *testing.T) {
 			usr.Session.Metadata.Uid,
 		},
 		"X-Octelium-Origin": []string{
-			fmt.Sprintf("https://cordium.%s",
-				(cc.Status.Domain)),
+			srv.rootURL,
 		},
 	})
 	assert.Nil(t, err, "%+v", err)
