@@ -22,6 +22,7 @@ import (
 
 	"context"
 
+	"github.com/octelium/cordium/cluster/common/ovutils"
 	otests "github.com/octelium/cordium/cluster/common/tests"
 	"github.com/octelium/octelium/apis/main/cordiumv1"
 	"github.com/octelium/octelium/apis/main/corev1"
@@ -35,6 +36,7 @@ import (
 	"github.com/octelium/octelium/pkg/grpcerr"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/stretchr/testify/assert"
+	"google.golang.org/protobuf/types/known/structpb"
 )
 
 func TestWorkspace(t *testing.T) {
@@ -340,7 +342,7 @@ func TestWorkspace(t *testing.T) {
 			},
 		})
 		assert.NotNil(t, err)
-		assert.True(t, grpcerr.IsInvalidArg(err), "%+v", err)
+		assert.True(t, grpcerr.IsNotFound(err), "%+v", err)
 
 		_, err = srv.StartWorkspace(usr.Ctx(), &cordiumv1.StartWorkspaceRequest{
 			WorkspaceRef: umetav1.GetObjectReference(ws),
@@ -844,4 +846,98 @@ func TestWorkspaceLimitKeepsSpec(t *testing.T) {
 	err = srv.setWorkspaceLimit(ctx, ws, spc, cc)
 	assert.Nil(t, err)
 	assert.True(t, pbutils.IsEqual(newLimit(8000), ws.Status.Limit))
+}
+
+func TestStartWorkspaceRegion(t *testing.T) {
+	ctx := context.Background()
+
+	tst, err := otests.Initialize(nil)
+	assert.Nil(t, err, "%+v", err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	fakeC := tst.C
+	tstAllowAllOwnSpace(t, fakeC.OcteliumC)
+	srv, err := NewServer(ctx, fakeC.OcteliumC)
+	assert.Nil(t, err)
+
+	adminSrv := admin.NewServer(&admin.Opts{
+		OcteliumC:  fakeC.OcteliumC,
+		IsEmbedded: true,
+	})
+
+	usr, err := tstuser.NewUserWithType(fakeC.OcteliumC, adminSrv, nil, nil, corev1.User_Spec_HUMAN, corev1.Session_Status_CLIENTLESS)
+	assert.Nil(t, err)
+
+	createRegion := func(isEnabled bool) *corev1.Region {
+		ext, err := pbutils.MessageToStruct(&cordiumv1.RegionExtInfo{IsEnabled: isEnabled})
+		assert.Nil(t, err)
+
+		region, err := fakeC.OcteliumC.CoreC().CreateRegion(ctx, &corev1.Region{
+			Metadata: &metav1.Metadata{
+				Name: utilrand.GetRandomStringCanonical(8),
+			},
+			Spec: &corev1.Region_Spec{},
+			Status: &corev1.Region_Status{
+				Ext: map[string]*structpb.Struct{
+					ovutils.ExtInfoLabel: ext,
+				},
+			},
+		})
+		assert.Nil(t, err, "%+v", err)
+		return region
+	}
+
+	preferred := createRegion(true)
+	requested := createRegion(true)
+	disabled := createRegion(false)
+
+	start := func(regionRef *metav1.ObjectReference) (*cordiumv1.Workspace, error) {
+		ws, err := srv.CreateWorkspace(usr.Ctx(), &cordiumv1.Workspace{
+			Metadata: &metav1.Metadata{},
+			Spec:     &cordiumv1.Workspace_Spec{},
+			Status:   &cordiumv1.Workspace_Status{},
+		})
+		assert.Nil(t, err, "%+v", err)
+
+		if _, err := srv.StartWorkspace(usr.Ctx(), &cordiumv1.StartWorkspaceRequest{
+			WorkspaceRef: umetav1.GetObjectReference(ws),
+			Config: &cordiumv1.StartWorkspaceRequest_Config{
+				RegionRef: regionRef,
+			},
+		}); err != nil {
+			return nil, err
+		}
+
+		return srv.GetWorkspace(usr.Ctx(), &metav1.GetOptions{Uid: ws.Metadata.Uid})
+	}
+
+	usrCfg, err := srv.GetUserConfig(usr.Ctx(), &cordiumv1.GetUserConfigRequest{})
+	assert.Nil(t, err)
+	usrCfg.Spec.PreferredRegion = preferred.Metadata.Name
+	_, err = srv.UpdateUserConfig(usr.Ctx(), usrCfg)
+	assert.Nil(t, err, "%+v", err)
+
+	for _, tc := range []struct {
+		ref *metav1.ObjectReference
+		res *corev1.Region
+	}{
+		{nil, preferred},
+		{&metav1.ObjectReference{}, preferred},
+		{&metav1.ObjectReference{Name: requested.Metadata.Name}, requested},
+		{&metav1.ObjectReference{Uid: requested.Metadata.Uid}, requested},
+		{umetav1.GetObjectReference(requested), requested},
+	} {
+		ws, err := start(tc.ref)
+		assert.Nil(t, err, "%+v", err)
+		assert.Equal(t, tc.res.Metadata.Uid, ws.Status.RegionRef.Uid)
+	}
+
+	_, err = start(&metav1.ObjectReference{Name: disabled.Metadata.Name})
+	assert.NotNil(t, err)
+	assert.True(t, grpcerr.IsInvalidArg(err), "%+v", err)
+
+	_, err = start(&metav1.ObjectReference{Name: utilrand.GetRandomStringCanonical(8)})
+	assert.NotNil(t, err)
+	assert.True(t, grpcerr.IsNotFound(err), "%+v", err)
 }

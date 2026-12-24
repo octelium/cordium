@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/asaskevich/govalidator"
 	"github.com/octelium/cordium/cluster/apiserver/apiserver/commonw"
 	"github.com/octelium/cordium/cluster/common/ourscsrv"
 	"github.com/octelium/octelium/apis/main/cordiumv1"
@@ -187,6 +186,10 @@ func (s *Server) DeleteTemplate(ctx context.Context, req *metav1.DeleteOptions) 
 
 func (s *Server) chooseRegion(ctx context.Context, ws *cordiumv1.Workspace, req *metav1.ObjectReference) (*corev1.Region, error) {
 
+	if req != nil && (req.Name != "" || req.Uid != "") {
+		return s.getRequestedRegion(ctx, req)
+	}
+
 	if usrCfg, err := s.GetUserConfig(ctx, &cordiumv1.GetUserConfigRequest{}); err == nil {
 		if usrCfg.Status.PreferredRegionRef != nil {
 			if region, err := s.octeliumC.CoreC().GetRegion(ctx, &rmetav1.GetOptions{
@@ -199,40 +202,22 @@ func (s *Server) chooseRegion(ctx context.Context, ws *cordiumv1.Workspace, req 
 		}
 	}
 
-	if req == nil {
-		regionList, err := s.octeliumC.CoreC().ListRegion(ctx, &rmetav1.ListOptions{
-			SpecLabels: map[string]string{
-				"has-workspace": "true",
-			},
-		})
-		if err != nil {
-			return nil, err
-		}
-		if len(regionList.Items) < 1 {
-			return nil, grpcutils.InvalidArg("No Region accepts Workspaces")
-		}
-		if len(regionList.Items) == 1 {
-			return regionList.Items[0], nil
-		}
-
-		return regionList.Items[utilrand.GetRandomRangeMath(0, len(regionList.Items)-1)], nil
-	}
-
-	if !govalidator.IsUUIDv4(req.Uid) {
-		return nil, grpcutils.InvalidArg("Invalid UID")
-	}
-
-	region, err := s.octeliumC.CoreC().GetRegion(ctx, &rmetav1.GetOptions{
-		Uid: req.Uid,
+	regionList, err := s.octeliumC.CoreC().ListRegion(ctx, &rmetav1.ListOptions{
+		SpecLabels: map[string]string{
+			"has-workspace": "true",
+		},
 	})
 	if err != nil {
-		return nil, err
+		return nil, serr.InternalWithErr(err)
 	}
-	if !regionHasCordium(region) {
-		return nil, grpcutils.InvalidArg("This Region does not accept Workspaces")
+	if len(regionList.Items) < 1 {
+		return nil, grpcutils.InvalidArg("No Region accepts Workspaces")
+	}
+	if len(regionList.Items) == 1 {
+		return regionList.Items[0], nil
 	}
 
-	return region, nil
+	return regionList.Items[utilrand.GetRandomRangeMath(0, len(regionList.Items)-1)], nil
 }
 
 func (s *Server) validateAndSetTemplate(ctx context.Context, req *cordiumv1.Template) error {

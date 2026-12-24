@@ -629,8 +629,12 @@ func (s *Server) StartWorkspace(ctx context.Context, req *cordiumv1.StartWorkspa
 
 	region, err := func() (*corev1.Region, error) {
 		if storageRegionRef != nil {
-			return s.octeliumC.CoreC().GetRegion(ctx,
+			ret, err := s.octeliumC.CoreC().GetRegion(ctx,
 				apivalidation.ObjectReferenceToRGetOptions(storageRegionRef))
+			if err != nil {
+				return nil, serr.InternalWithErr(err)
+			}
+			return ret, nil
 		}
 
 		return s.chooseRegion(ctx, ws, func() *metav1.ObjectReference {
@@ -641,7 +645,7 @@ func (s *Server) StartWorkspace(ctx context.Context, req *cordiumv1.StartWorkspa
 		}())
 	}()
 	if err != nil {
-		return nil, serr.InternalWithErr(err)
+		return nil, err
 	}
 
 	cc, err := s.octeliumC.CoreV1Utils().GetClusterConfig(ctx)

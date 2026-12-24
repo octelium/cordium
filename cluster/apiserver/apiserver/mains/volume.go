@@ -22,7 +22,6 @@ import (
 	"github.com/octelium/cordium/cluster/apiserver/apiserver/commonw"
 	"github.com/octelium/cordium/cluster/common/ourscsrv"
 	"github.com/octelium/octelium/apis/main/cordiumv1"
-	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/common"
@@ -131,7 +130,7 @@ func (s *Server) CreateVolume(ctx context.Context, req *cordiumv1.Volume) (*cord
 		return nil, err
 	}
 
-	region, err := s.chooseVolumeRegion(ctx, func() *metav1.ObjectReference {
+	region, err := s.chooseRegion(ctx, nil, func() *metav1.ObjectReference {
 		if req.Status == nil {
 			return nil
 		}
@@ -291,34 +290,6 @@ func (s *Server) DeleteVolume(ctx context.Context,
 	}
 
 	return &metav1.OperationResult{}, nil
-}
-
-func (s *Server) chooseVolumeRegion(ctx context.Context,
-	req *metav1.ObjectReference) (*corev1.Region, error) {
-
-	if req == nil || (req.Name == "" && req.Uid == "") {
-		region, err := s.chooseRegion(ctx, nil, nil)
-		if err != nil {
-			return nil, serr.K8sNotFoundOrInternalWithErr(err)
-		}
-		return region, nil
-	}
-
-	if err := apivalidation.CheckObjectRef(req, &apivalidation.CheckGetOptionsOpts{}); err != nil {
-		return nil, err
-	}
-
-	region, err := s.octeliumC.CoreC().GetRegion(ctx, apivalidation.ObjectReferenceToRGetOptions(req))
-	if err != nil {
-		return nil, serr.K8sNotFoundOrInternalWithErr(err)
-	}
-
-	if !regionHasCordium(region) {
-		return nil, grpcutils.InvalidArg("The Region: %s does not accept Workspaces",
-			region.Metadata.Name)
-	}
-
-	return region, nil
 }
 
 func (s *Server) checkVolumeIsNotMounted(ctx context.Context, vol *cordiumv1.Volume) error {

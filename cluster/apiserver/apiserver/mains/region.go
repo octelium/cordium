@@ -25,6 +25,8 @@ import (
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/serr"
+	"github.com/octelium/octelium/cluster/common/apivalidation"
+	"github.com/octelium/octelium/cluster/common/grpcutils"
 	"github.com/octelium/octelium/cluster/common/urscsrv"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/pkg/errors"
@@ -61,6 +63,25 @@ func (s *Server) ListRegion(ctx context.Context, req *cordiumv1.ListRegionOption
 
 	return ret, nil
 
+}
+
+func (s *Server) getRequestedRegion(ctx context.Context, req *metav1.ObjectReference) (*corev1.Region, error) {
+
+	if err := apivalidation.CheckObjectRef(req, &apivalidation.CheckGetOptionsOpts{}); err != nil {
+		return nil, err
+	}
+
+	region, err := s.octeliumC.CoreC().GetRegion(ctx, apivalidation.ObjectReferenceToRGetOptions(req))
+	if err != nil {
+		return nil, serr.K8sNotFoundOrInternalWithErr(err)
+	}
+
+	if !regionHasCordium(region) {
+		return nil, grpcutils.InvalidArg("The Region: %s does not accept Workspaces",
+			region.Metadata.Name)
+	}
+
+	return region, nil
 }
 
 func getRegionExtInfo(r *corev1.Region) (*cordiumv1.RegionExtInfo, error) {
