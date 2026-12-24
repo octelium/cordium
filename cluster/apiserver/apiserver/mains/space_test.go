@@ -25,6 +25,7 @@ import (
 	"github.com/octelium/octelium/apis/main/cordiumv1"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
+	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
 	"github.com/octelium/octelium/cluster/common/tests/tstuser"
 	"github.com/octelium/octelium/cluster/common/vutils"
@@ -296,4 +297,98 @@ func TestMemberSpaceFromSpaceRef(t *testing.T) {
 		assert.NotNil(t, err)
 		assert.True(t, grpcerr.IsInvalidArg(err), "%+v", err)
 	}
+}
+
+func TestListSpaceMember(t *testing.T) {
+
+	ctx := context.Background()
+
+	tst, err := otests.Initialize(nil)
+	assert.Nil(t, err, "%+v", err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	fakeC := tst.C
+	tstAllowAllOwnSpace(t, fakeC.OcteliumC)
+	srv, err := NewServer(ctx, fakeC.OcteliumC)
+	assert.Nil(t, err)
+	adminSrv := admin.NewServer(&admin.Opts{
+		OcteliumC:  fakeC.OcteliumC,
+		IsEmbedded: true,
+	})
+
+	owner, err := tstuser.NewUserWithType(fakeC.OcteliumC, adminSrv, nil, nil, corev1.User_Spec_HUMAN, corev1.Session_Status_CLIENTLESS)
+	assert.Nil(t, err)
+	usr, err := tstuser.NewUserWithType(fakeC.OcteliumC, adminSrv, nil, nil, corev1.User_Spec_HUMAN, corev1.Session_Status_CLIENTLESS)
+	assert.Nil(t, err)
+
+	var orgs []*cordiumv1.Space
+	for range 3 {
+		org, err := srv.CreateSpace(owner.Ctx(), &cordiumv1.Space{
+			Metadata: &metav1.Metadata{
+				Name: fmt.Sprintf("%s.cordium", utilrand.GetRandomStringCanonical(8)),
+			},
+			Spec: &cordiumv1.Space_Spec{},
+		})
+		assert.Nil(t, err)
+
+		_, err = srv.CreateMembership(owner.Ctx(), &cordiumv1.CreateMembershipRequest{
+			SpaceRef: umetav1.GetObjectReference(org),
+			UserType: &cordiumv1.CreateMembershipRequest_UserRef{
+				UserRef: umetav1.GetObjectReference(usr.Usr),
+			},
+		})
+		assert.Nil(t, err, "%+v", err)
+		orgs = append(orgs, org)
+	}
+
+	usrSpc, err := srv.CreateSpace(usr.Ctx(), &cordiumv1.Space{
+		Metadata: &metav1.Metadata{
+			Name: utilrand.GetRandomStringCanonical(8),
+		},
+		Spec: &cordiumv1.Space_Spec{},
+	})
+	assert.Nil(t, err)
+
+	list := func(typ cordiumv1.Space_Status_Type, common *metav1.CommonListOptions) *cordiumv1.SpaceList {
+		ret, err := srv.ListSpace(usr.Ctx(), &cordiumv1.ListSpaceOptions{
+			Mode:   cordiumv1.ListSpaceOptions_MODE_MEMBER,
+			Type:   typ,
+			Common: common,
+		})
+		assert.Nil(t, err, "%+v", err)
+		return ret
+	}
+
+	assert.Equal(t, 4, len(list(cordiumv1.Space_Status_SPACE_TYPE_UNSET, nil).Items))
+	assert.Equal(t, 3, len(list(cordiumv1.Space_Status_ORGANIZATION, nil).Items))
+
+	usrSpcList := list(cordiumv1.Space_Status_USER, nil)
+	assert.Equal(t, 1, len(usrSpcList.Items))
+	assert.Equal(t, usrSpc.Metadata.Uid, usrSpcList.Items[0].Metadata.Uid)
+
+	{
+		ret := list(cordiumv1.Space_Status_ORGANIZATION, &metav1.CommonListOptions{ItemsPerPage: 2})
+		assert.Equal(t, 2, len(ret.Items))
+		assert.Equal(t, uint32(3), ret.ListResponseMeta.TotalCount)
+		assert.True(t, ret.ListResponseMeta.HasMore)
+
+		ret = list(cordiumv1.Space_Status_ORGANIZATION, &metav1.CommonListOptions{ItemsPerPage: 2, Page: 1})
+		assert.Equal(t, 1, len(ret.Items))
+		assert.False(t, ret.ListResponseMeta.HasMore)
+
+		_, err := srv.ListSpace(usr.Ctx(), &cordiumv1.ListSpaceOptions{
+			Mode:   cordiumv1.ListSpaceOptions_MODE_MEMBER,
+			Type:   cordiumv1.Space_Status_ORGANIZATION,
+			Common: &metav1.CommonListOptions{ItemsPerPage: 2, Page: 2},
+		})
+		assert.NotNil(t, err)
+		assert.True(t, grpcerr.IsNotFound(err), "%+v", err)
+	}
+
+	_, err = fakeC.OcteliumC.CordiumC().DeleteSpace(ctx, &rmetav1.DeleteOptions{Uid: orgs[0].Metadata.Uid})
+	assert.Nil(t, err)
+
+	assert.Equal(t, 3, len(list(cordiumv1.Space_Status_SPACE_TYPE_UNSET, nil).Items))
+	assert.Equal(t, 2, len(list(cordiumv1.Space_Status_ORGANIZATION, nil).Items))
 }

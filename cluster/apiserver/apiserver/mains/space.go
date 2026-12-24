@@ -499,41 +499,84 @@ func (s *Server) ListSpace(ctx context.Context, req *cordiumv1.ListSpaceOptions)
 		}
 		return ret, nil
 	case cordiumv1.ListSpaceOptions_MODE_MEMBER:
-		filters := []*rmetav1.ListOptions_Filter{
-			urscsrv.FilterStatusUserUID(i.User.Metadata.Uid),
-		}
-
-		switch req.Type {
-		case cordiumv1.Space_Status_USER:
-			filters = append(filters, urscsrv.FilterFieldEQValStr("status.type", "USER"))
-		case cordiumv1.Space_Status_ORGANIZATION:
-			filters = append(filters, urscsrv.FilterFieldEQValStr("status.type", "ORGANIZATION"))
-		}
-		memList, err := s.octeliumC.CordiumC().ListMembership(ctx,
-			urscsrv.GetUserPublicListOptions(req, filters...))
-		if err != nil {
-			return nil, err
-		}
-		ret := &cordiumv1.SpaceList{
-			ApiVersion:       ucordiumv1.APIVersion,
-			Kind:             "SpaceList",
-			ListResponseMeta: memList.ListResponseMeta,
-		}
-
-		for _, itm := range memList.Items {
-			org, err := s.octeliumC.CordiumC().GetSpace(ctx, &rmetav1.GetOptions{
-				Uid: itm.Status.SpaceRef.Uid,
-			})
-			if err != nil {
-				return nil, err
-			}
-			ret.Items = append(ret.Items, org)
-		}
-
-		return ret, nil
+		return s.listSpaceMember(ctx, i.User, req)
 	default:
 		return nil, grpcutils.InvalidArg("Invalid Mode")
 	}
+}
+
+func (s *Server) listSpaceMember(ctx context.Context, usr *corev1.User, req *cordiumv1.ListSpaceOptions) (*cordiumv1.SpaceList, error) {
+	hasType := req.Type != cordiumv1.Space_Status_SPACE_TYPE_UNSET
+
+	listOpts := urscsrv.GetUserPublicListOptions(req, urscsrv.FilterStatusUserUID(usr.Metadata.Uid))
+	if hasType {
+		listOpts.Paginate = false
+	}
+
+	memList, err := s.octeliumC.CordiumC().ListMembership(ctx, listOpts)
+	if err != nil {
+		return nil, err
+	}
+
+	ret := &cordiumv1.SpaceList{
+		ApiVersion:       ucordiumv1.APIVersion,
+		Kind:             "SpaceList",
+		ListResponseMeta: memList.ListResponseMeta,
+	}
+
+	for _, itm := range memList.Items {
+		org, err := s.octeliumC.CordiumC().GetSpace(ctx, &rmetav1.GetOptions{
+			Uid: itm.Status.SpaceRef.Uid,
+		})
+		if err != nil {
+			if grpcerr.IsNotFound(err) {
+				continue
+			}
+			return nil, err
+		}
+		if hasType && org.Status.Type != req.Type {
+			continue
+		}
+		ret.Items = append(ret.Items, org)
+	}
+
+	if hasType {
+		ret.Items, ret.ListResponseMeta, err = paginateSpaces(ret.Items, req.Common)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return ret, nil
+}
+
+func paginateSpaces(items []*cordiumv1.Space, opts *metav1.CommonListOptions) ([]*cordiumv1.Space, *metav1.ListResponseMeta, error) {
+	const defaultItemsPerPage = 200
+	const maxItemsPerPage = 1000
+
+	total := uint64(len(items))
+	page := uint64(opts.GetPage())
+	limit := uint64(opts.GetItemsPerPage())
+	switch {
+	case limit == 0:
+		limit = defaultItemsPerPage
+	case limit > maxItemsPerPage:
+		limit = maxItemsPerPage
+	}
+
+	start := page * limit
+	if page > 0 && start >= total {
+		return nil, nil, grpcutils.NotFound("Not Items found for that page")
+	}
+
+	end := min(start+limit, total)
+
+	return items[start:end], &metav1.ListResponseMeta{
+		Page:         uint32(page),
+		ItemsPerPage: uint32(limit),
+		TotalCount:   uint32(total),
+		HasMore:      end < total,
+	}, nil
 }
 
 func (s *Server) LeaveSpace(ctx context.Context, req *cordiumv1.LeaveSpaceRequest) (*cordiumv1.LeaveSpaceResponse, error) {
