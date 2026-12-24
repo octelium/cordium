@@ -20,6 +20,7 @@ import (
 	"context"
 	"os"
 	"path"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -195,5 +196,29 @@ services:
 		assert.Nil(t, err, "%+v", err)
 		assert.Equal(t, tc.dockerfile, ret.dockerfile, tc.service)
 		assert.Equal(t, tc.context, ret.context, tc.service)
+	}
+}
+
+func TestGetDownloadContainerfileArgs(t *testing.T) {
+	for _, arg := range []string{
+		"https://example.com/Dockerfile",
+		" https://example.com/a/Dockerfile?token=abc ",
+	} {
+		ret, err := getDownloadContainerfileArgs(arg, "/octelium/build/Dockerfile")
+		assert.Nil(t, err, "%+v", err)
+		assert.Equal(t, []string{"--output", "/octelium/build/Dockerfile", "--", strings.TrimSpace(arg)}, ret[len(ret)-4:])
+	}
+
+	for _, arg := range []string{
+		"",
+		"http://example.com/Dockerfile",
+		"file:///etc/passwd",
+		"/etc/passwd",
+		"example.com/Dockerfile",
+		"https://",
+		"--config=/etc/passwd",
+	} {
+		_, err := getDownloadContainerfileArgs(arg, "/octelium/build/Dockerfile")
+		assert.NotNil(t, err, arg)
 	}
 }

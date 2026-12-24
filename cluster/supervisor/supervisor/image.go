@@ -18,6 +18,8 @@ package supervisor
 
 import (
 	"context"
+	"fmt"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -83,6 +85,8 @@ func (s *Server) prepareAndBuildImage(ctx context.Context) error {
 	return doFn()
 }
 
+const maxContainerfileSize = 1024 * 1024
+
 func (s *Server) prepareImageContainerfile(ctx context.Context) error {
 
 	zap.L().Debug("Preparing image from Containerfile")
@@ -103,7 +107,18 @@ func (s *Server) prepareImageContainerfile(ctx context.Context) error {
 		}
 
 	case *cordiumv1.Workspace_Spec_Image_Dockerfile_Url:
-		fPath = spec.GetUrl()
+		fPath = path.Join(s.buildDir, ".cordium.Dockerfile")
+		defer os.Remove(fPath)
+
+		if err := s.downloadContainerfile(ctx, spec.GetUrl(), fPath); err != nil {
+			s.setFailure(&cordiumv1.Workspace_Status_Failure{
+				Message: "Could not download the Dockerfile",
+				Type: &cordiumv1.Workspace_Status_Failure_ImageBuild_{
+					ImageBuild: &cordiumv1.Workspace_Status_Failure_ImageBuild{},
+				},
+			})
+			return err
+		}
 	}
 
 	if err := s.buildImage(ctx, s.buildDir, fPath, ".", nil); err != nil {
@@ -111,6 +126,43 @@ func (s *Server) prepareImageContainerfile(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+func (s *Server) downloadContainerfile(ctx context.Context, arg, dstPath string) error {
+	args, err := getDownloadContainerfileArgs(arg, dstPath)
+	if err != nil {
+		return err
+	}
+
+	zap.L().Debug("Downloading Containerfile", zap.String("dst", dstPath))
+
+	if out, err := s.getCommandAsOcteliumNOStdout(ctx, "curl", args...).CombinedOutput(); err != nil {
+		return errors.Errorf("Could not download the Dockerfile: %+v: %s", err, string(out))
+	}
+
+	return nil
+}
+
+func getDownloadContainerfileArgs(arg, dstPath string) ([]string, error) {
+	u, err := url.Parse(strings.TrimSpace(arg))
+	if err != nil {
+		return nil, errors.Errorf("Invalid Dockerfile URL")
+	}
+	if u.Scheme != "https" || u.Host == "" {
+		return nil, errors.Errorf("The Dockerfile URL must be an https URL")
+	}
+
+	return []string{
+		"--fail", "--silent", "--show-error", "--globoff",
+		"--location", "--max-redirs", "5",
+		"--proto", "=https", "--proto-redir", "=https",
+		"--connect-timeout", "20",
+		"--max-time", "60",
+		"--retry", "3",
+		"--max-filesize", fmt.Sprintf("%d", maxContainerfileSize),
+		"--output", dstPath,
+		"--", u.String(),
+	}, nil
 }
 
 func (s *Server) prepareImageDockerCompose(ctx context.Context, devcontainerDir, filePath, serviceName string) error {
