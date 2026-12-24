@@ -348,3 +348,34 @@ func TestCheckTerminalIDBoundaries(t *testing.T) {
 		assert.NotNil(t, CheckTerminalID(id), "%s", id)
 	}
 }
+
+func TestRenderString(t *testing.T) {
+	vars := map[string]string{
+		"ORG":   "octelium",
+		"NAME":  "cordium",
+		"NAME2": "other",
+		"REF":   "${{ vars.ORG }}",
+		"EMPTY": "",
+	}
+
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{in: "", want: ""},
+		{in: "https://github.com/octelium", want: "https://github.com/octelium"},
+		{in: "${{ vars.ORG }}/${{vars.NAME}}", want: "octelium/cordium"},
+		{in: "${{  vars.NAME2  }}-${{ vars.NAME}}", want: "other-cordium"},
+		{in: "${{ vars.ORG }}/${{ vars.ORG }}", want: "octelium/octelium"},
+		{in: "a${{ vars.EMPTY }}b${{ vars.UNDEFINED }}c", want: "abc"},
+		{in: "${{ secrets.TOKEN }}:${{ vars.UNDEFINED }}", want: "${{ secrets.TOKEN }}:"},
+		{in: "${{ env.HOME }}/${{ vars.NAME }}", want: "${{ env.HOME }}/cordium"},
+		{in: "${{ vars.REF }}", want: "${{ vars.ORG }}"},
+		{in: "${{ vars.ORG", want: "${{ vars.ORG"},
+		{in: "${{ vars.UNDEFINED ${{ vars.NAME }}", want: "${{ vars.UNDEFINED cordium"},
+	} {
+		t.Run(tc.in, func(t *testing.T) {
+			assert.Equal(t, tc.want, renderString(tc.in, vars))
+		})
+	}
+}

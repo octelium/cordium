@@ -22,8 +22,6 @@ import (
 	"path"
 	"regexp"
 
-	"strings"
-
 	"github.com/asaskevich/govalidator"
 	"github.com/octelium/octelium/apis/main/cordiumv1"
 	"github.com/octelium/octelium/cluster/common/grpcutils"
@@ -243,6 +241,8 @@ func resolveVars(
 	return ret
 }
 
+var rgxVar = regexp.MustCompile(`\$\{\{\s*vars\.([^{}]*?)\s*\}\}`)
+
 func renderSpec(spec *cordiumv1.Workspace_Spec, vars map[string]string) {
 	if spec == nil || len(vars) == 0 {
 		return
@@ -311,24 +311,9 @@ func renderRepository(repo *cordiumv1.Workspace_Spec_Repository, vars map[string
 }
 
 func renderString(s string, vars map[string]string) string {
-	if !strings.Contains(s, "${{") {
-		return s
-	}
-	for name, value := range vars {
-		s = strings.ReplaceAll(s, "${{ vars."+name+" }}", value)
-		s = strings.ReplaceAll(s, "${{vars."+name+"}}", value)
-	}
-
-	for strings.Contains(s, "${{ vars.") || strings.Contains(s, "${{vars.") {
-		start := strings.Index(s, "${{")
-		end := strings.Index(s[start:], "}}")
-		if end == -1 {
-			break
-		}
-		s = s[:start] + s[start+end+2:]
-	}
-
-	return s
+	return rgxVar.ReplaceAllStringFunc(s, func(match string) string {
+		return vars[rgxVar.FindStringSubmatch(match)[1]]
+	})
 }
 
 func Merge(req *MergeSpecReq) (*cordiumv1.Workspace, error) {
