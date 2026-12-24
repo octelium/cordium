@@ -52,6 +52,8 @@ func CleanupCmdString(arg string) string {
 
 const VolumeRootDir = "/cordium-volumes"
 
+const SetupStateFilename = "setup-done"
+
 func GetVolumePathByUID(uid string) string {
 	return fmt.Sprintf("%s/%s", VolumeRootDir, uid)
 }

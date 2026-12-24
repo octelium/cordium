@@ -162,6 +162,8 @@ func (t *taskManager) run() error {
 		}
 	}
 
+	t.srv.setSetupDone()
+
 	if err := t.runTasksByType(ctx, cordiumv1.Workspace_Spec_Runtime_Task_POST_START); err != nil {
 		return err
 	}

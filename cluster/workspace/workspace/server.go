@@ -115,6 +115,7 @@ type Server struct {
 	runningWG sync.WaitGroup
 
 	buildDoneCh chan struct{}
+	repoDoneCh  chan struct{}
 }
 
 type userInfo struct {
@@ -173,6 +174,7 @@ func NewServer(ctx context.Context) (*Server, error) {
 			subscribersMap: make(map[string]*statusSubscription),
 		},
 		buildDoneCh: make(chan struct{}, 5),
+		repoDoneCh:  make(chan struct{}),
 	}
 	server.terminalSrv.termMap = make(map[string]*terminal)
 

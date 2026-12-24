@@ -69,14 +69,14 @@ func (s *Server) doInitialize() error {
 
 	ws := req.Workspace
 
-	s.persistentStateSource = req.PersistentStateSource
+	s.persistentStateSource = getPersistentStateSource(req.PersistentStateSource)
 
 	s.isFreshRun = func() bool {
 		if ldflags.IsTest() {
 			return true
 		}
 
-		switch req.PersistentStateSource {
+		switch s.persistentStateSource {
 		case ccordiumv1.PersistentStateSource_PERSISTENT_STATE_SOURCE_EMPTY:
 			return true
 		case ccordiumv1.PersistentStateSource_PERSISTENT_STATE_SOURCE_EXISTING,
@@ -167,6 +167,10 @@ func (s *Server) doInitialize() error {
 	}
 
 	if s.isFreshRun {
+		if err := s.cleanupIncompleteSetup(ctx); err != nil {
+			zap.L().Warn("Could not clean up an incomplete setup", zap.Error(err))
+		}
+
 		if err := s.createPod(ctx); err != nil {
 			return errors.Errorf("Could not create workspace pod: %+v", err)
 		}
@@ -258,7 +262,7 @@ func (s *Server) doInitialize() error {
 		Ssh:                 req.Ssh,
 		TemplateHasSnapshot: req.TemplateHasSnapshot,
 
-		PersistentStateSource: req.PersistentStateSource,
+		PersistentStateSource: s.persistentStateSource,
 		VolumeMounts:          req.VolumeMounts,
 	}
 

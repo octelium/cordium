@@ -21,6 +21,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"sync"
 
 	"github.com/octelium/cordium/cluster/common/gitutils"
 	"github.com/octelium/octelium/apis/main/cordiumv1"
@@ -71,10 +72,19 @@ func (s *Server) completeRepoClone(ctx context.Context) error {
 
 	if !s.isFreshRun {
 		zap.L().Debug("Not a fresh run. No need to complete repo clone")
+		close(s.repoDoneCh)
+		return nil
+	}
+
+	if s.spec.GetRepository().GetUrl() == "" && len(s.spec.GetAdditionalRepositories()) == 0 {
+		zap.L().Debug("No repos. No need to complete repo clone")
+		close(s.repoDoneCh)
 		return nil
 	}
 
 	if s.initReq.Workspace.Status.IsBuild {
+		defer close(s.repoDoneCh)
+
 		if err := s.completeFetchMainRepo(ctx); err != nil {
 			return err
 		}
@@ -84,9 +94,12 @@ func (s *Server) completeRepoClone(ctx context.Context) error {
 		}
 
 	} else {
+		var wg sync.WaitGroup
+		wg.Add(2)
 		s.runningWG.Add(2)
 		go func() {
 			defer s.runningWG.Done()
+			defer wg.Done()
 			if err := s.completeFetchMainRepo(ctx); err != nil {
 				zap.L().Error("Could not complete fetch main repo", zap.Error(err))
 			}
@@ -95,9 +108,15 @@ func (s *Server) completeRepoClone(ctx context.Context) error {
 
 		go func() {
 			defer s.runningWG.Done()
+			defer wg.Done()
 			if err := s.cloneAdditionalRepos(ctx); err != nil {
 				zap.L().Error("Could not clone additional repos", zap.Error(err))
 			}
+		}()
+
+		go func() {
+			wg.Wait()
+			close(s.repoDoneCh)
 		}()
 	}
 
