@@ -17,9 +17,12 @@
 package suputils
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"net"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -102,12 +105,7 @@ type GetWorkspaceSupClientOpts struct {
 	Host string
 }
 
-func GetWorkspaceSupClient(ws *cordiumv1.Workspace, o *GetWorkspaceSupClientOpts) (*WorkspaceSupClient, error) {
-	ret := &WorkspaceSupClient{
-		name: ws.Metadata.Name,
-		uid:  ws.Metadata.Uid,
-	}
-
+func getInterceptorOptions() []grpc.DialOption {
 	retryCodes := []codes.Code{
 		codes.Unavailable,
 		codes.ResourceExhausted,
@@ -119,6 +117,7 @@ func GetWorkspaceSupClient(ws *cordiumv1.Workspace, o *GetWorkspaceSupClientOpts
 	}
 
 	unaryMiddlewares := []grpc.UnaryClientInterceptor{
+		terminalInterceptor,
 		grpc_retry.UnaryClientInterceptor(
 			grpc_retry.WithMax(64),
 			grpc_retry.WithPerRetryTimeout(1500*time.Millisecond),
@@ -133,6 +132,43 @@ func GetWorkspaceSupClient(ws *cordiumv1.Workspace, o *GetWorkspaceSupClientOpts
 			grpc_retry.WithCodes(retryCodes...)),
 	}
 
+	return []grpc.DialOption{
+		grpc.WithChainUnaryInterceptor(unaryMiddlewares...),
+		grpc.WithChainStreamInterceptor(streamMiddlewares...),
+	}
+}
+
+func terminalInterceptor(ctx context.Context, method string, req, reply any,
+	cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+
+	if !strings.HasPrefix(method, fmt.Sprintf("/%s/", ccordiumv1.TerminalService_ServiceDesc.ServiceName)) {
+		return invoker(ctx, method, req, reply, cc, opts...)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	switch method {
+	case ccordiumv1.TerminalService_CreateTerminal_FullMethodName,
+		ccordiumv1.TerminalService_WriteDataTerminal_FullMethodName:
+		opts = append(slices.Clone(opts),
+			grpc.WaitForReady(true),
+			grpc_retry.WithPerRetryTimeout(0),
+			grpc_retry.WithCodes(codes.Unknown))
+	}
+
+	return invoker(ctx, method, req, reply, cc, opts...)
+}
+
+func GetWorkspaceSupClient(ws *cordiumv1.Workspace, o *GetWorkspaceSupClientOpts) (*WorkspaceSupClient, error) {
+	ret := &WorkspaceSupClient{
+		name: ws.Metadata.Name,
+		uid:  ws.Metadata.Uid,
+	}
+
+	opts := append(getInterceptorOptions(),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+
 	grpcConn, err := grpc.NewClient(
 		func() string {
 			if o != nil && o.Host != "" {
@@ -144,9 +180,7 @@ func GetWorkspaceSupClient(ws *cordiumv1.Workspace, o *GetWorkspaceSupClientOpts
 			}
 			return getWorkspaceSupHostAddr(ws)
 		}(),
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithChainUnaryInterceptor(unaryMiddlewares...),
-		grpc.WithChainStreamInterceptor(streamMiddlewares...),
+		opts...,
 	)
 	if err != nil {
 		return nil, err
