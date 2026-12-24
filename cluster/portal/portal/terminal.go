@@ -29,10 +29,13 @@ import (
 	"go.uber.org/zap"
 )
 
+const terminalReset = "\x1bc"
+
 type terminal struct {
-	id string
-	mu sync.Mutex
-	c  *suputils.WorkspaceSupClient
+	id    string
+	mu    sync.Mutex
+	c     *suputils.WorkspaceSupClient
+	termC ccordiumv1.TerminalServiceClient
 
 	msgSrvCh chan<- *cordiumv1.ServerMessage
 
@@ -43,15 +46,20 @@ type terminal struct {
 	isClosed bool
 
 	stream ccordiumv1.TerminalService_ListenTerminalClient
+
+	onDone func(t *terminal)
 }
 
 func newTerminal(
 	tid string,
 	c *suputils.WorkspaceSupClient,
-	msgSrvCh chan<- *cordiumv1.ServerMessage) *terminal {
+	msgSrvCh chan<- *cordiumv1.ServerMessage,
+	onDone func(t *terminal)) *terminal {
 	ret := &terminal{
 		c:        c,
+		termC:    c.TermC(),
 		msgSrvCh: msgSrvCh,
+		onDone:   onDone,
 	}
 
 	ret.id = tid
@@ -97,10 +105,9 @@ func (t *terminal) run(ctx context.Context) error {
 	ctx, cancelFn := context.WithCancel(ctx)
 	t.cancelFn = cancelFn
 
-	t.stream, err = t.c.TermC().ListenTerminal(ctx, &ccordiumv1.ListenTerminalRequest{
-		Id: t.id,
-	})
+	t.stream, err = t.listen(ctx)
 	if err != nil {
+		cancelFn()
 		return err
 	}
 
@@ -110,38 +117,91 @@ func (t *terminal) run(ctx context.Context) error {
 	return nil
 }
 
+func (t *terminal) listen(ctx context.Context) (ccordiumv1.TerminalService_ListenTerminalClient, error) {
+	return t.termC.ListenTerminal(ctx, &ccordiumv1.ListenTerminalRequest{
+		Id: t.id,
+	})
+}
+
 func (t *terminal) startSendLoop(ctx context.Context) {
 
 	// defer close(t.sendCh)
+	if t.onDone != nil {
+		defer t.onDone(t)
+	}
 
 	zap.L().Debug("Starting send loop for terminal", zap.String("uid", t.id))
 	// stupid fix to make sure that TerminalCreated msg is sent first before any data
 	time.Sleep(100 * time.Millisecond)
-	for {
+
+	isClosed, err := t.doSendLoop(ctx, false)
+
+	for attempt := 0; !isClosed && ctx.Err() == nil; attempt++ {
+		zap.L().Debug("Terminal stream ended", zap.String("uid", t.id), zap.Error(err))
+
+		if attempt >= 10 || !isTerminalStreamRetriable(err) {
+			t.handleSend(ctx, &ccordiumv1.ListenTerminalResponse{
+				Type: &ccordiumv1.ListenTerminalResponse_Close_{
+					Close: &ccordiumv1.ListenTerminalResponse_Close{},
+				},
+			})
+			return
+		}
+
 		select {
 		case <-ctx.Done():
-			zap.L().Debug("ctx done. Exiting terminal send loop", zap.String("uid", t.id))
 			return
-		default:
-			msg, err := t.stream.Recv()
-			if err != nil {
-				if grpcerr.IsCanceled(err) {
-					return
-				}
-				zap.L().Debug("Could not recv in terminal send loop. Exiting...", zap.Error(err))
-				return
-			}
-			t.handleSend(msg)
+		case <-time.After(500 * time.Millisecond):
+		}
 
+		t.stream, err = t.listen(ctx)
+		if err != nil {
+			continue
+		}
+
+		startedAt := time.Now()
+		isClosed, err = t.doSendLoop(ctx, true)
+		if time.Since(startedAt) > time.Minute {
+			attempt = 0
 		}
 	}
 }
 
-func (t *terminal) handleSend(msg *ccordiumv1.ListenTerminalResponse) error {
+func isTerminalStreamRetriable(err error) bool {
+	return grpcerr.IsUnavailable(err) || grpcerr.IsInternal(err) || grpcerr.IsUnknown(err)
+}
+
+func (t *terminal) doSendLoop(ctx context.Context, isReattached bool) (bool, error) {
+	for {
+		msg, err := t.stream.Recv()
+		if err != nil {
+			return false, err
+		}
+
+		if isReattached {
+			isReattached = false
+			t.handleSend(ctx, &ccordiumv1.ListenTerminalResponse{
+				Type: &ccordiumv1.ListenTerminalResponse_Stdout_{
+					Stdout: &ccordiumv1.ListenTerminalResponse_Stdout{
+						Data: []byte(terminalReset),
+					},
+				},
+			})
+		}
+
+		t.handleSend(ctx, msg)
+
+		if msg.GetClose() != nil {
+			return true, nil
+		}
+	}
+}
+
+func (t *terminal) handleSend(ctx context.Context, msg *ccordiumv1.ListenTerminalResponse) error {
 
 	switch msg.Type.(type) {
 	case *ccordiumv1.ListenTerminalResponse_Stdout_:
-		t.sendMsg(&cordiumv1.ListenTerminalResponse{
+		t.sendMsg(ctx, &cordiumv1.ListenTerminalResponse{
 			Type: &cordiumv1.ListenTerminalResponse_Stdout_{
 				Stdout: &cordiumv1.ListenTerminalResponse_Stdout{
 					Data: msg.GetStdout().Data,
@@ -149,7 +209,7 @@ func (t *terminal) handleSend(msg *ccordiumv1.ListenTerminalResponse) error {
 			},
 		})
 	case *ccordiumv1.ListenTerminalResponse_WindowSize_:
-		t.sendMsg(&cordiumv1.ListenTerminalResponse{
+		t.sendMsg(ctx, &cordiumv1.ListenTerminalResponse{
 			Type: &cordiumv1.ListenTerminalResponse_WindowSize_{
 				WindowSize: &cordiumv1.ListenTerminalResponse_WindowSize{
 					Cols: msg.GetWindowSize().Cols,
@@ -158,7 +218,7 @@ func (t *terminal) handleSend(msg *ccordiumv1.ListenTerminalResponse) error {
 			},
 		})
 	case *ccordiumv1.ListenTerminalResponse_Close_:
-		t.sendMsg(&cordiumv1.ListenTerminalResponse{
+		t.sendMsg(ctx, &cordiumv1.ListenTerminalResponse{
 			Type: &cordiumv1.ListenTerminalResponse_Close_{
 				Close: &cordiumv1.ListenTerminalResponse_Close{},
 			},
@@ -218,7 +278,7 @@ func (t *terminal) handleReceive(ctx context.Context, msg *cordiumv1.ClientMessa
 }
 */
 
-func (t *terminal) sendMsg(resp *cordiumv1.ListenTerminalResponse) {
+func (t *terminal) sendMsg(ctx context.Context, resp *cordiumv1.ListenTerminalResponse) {
 	// zap.S().Debugf("Sending msg data: %s", string(data))
 	msg := &cordiumv1.ServerMessage{
 		Type: &cordiumv1.ServerMessage_ListenTerminalEvent_{
@@ -229,7 +289,10 @@ func (t *terminal) sendMsg(resp *cordiumv1.ListenTerminalResponse) {
 		},
 	}
 
-	t.msgSrvCh <- msg
+	select {
+	case t.msgSrvCh <- msg:
+	case <-ctx.Done():
+	}
 }
 
 func (m *terminalMap) remove(tid string) error {
@@ -240,4 +303,13 @@ func (m *terminalMap) remove(tid string) error {
 		delete(m.terminalMap, tid)
 	}
 	return nil
+}
+
+func (m *terminalMap) removeTerminal(term *terminal) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if cur, ok := m.terminalMap[term.id]; ok && cur == term {
+		delete(m.terminalMap, term.id)
+	}
+	term.close()
 }

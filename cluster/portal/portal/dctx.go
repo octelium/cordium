@@ -334,7 +334,7 @@ func (c *dctx) handleClientMsg(ctx context.Context, msg *cordiumv1.ClientMessage
 				return nil, err
 			}
 
-			term := newTerminal(req.Id, supC, c.msgSrvCh)
+			term := newTerminal(req.Id, supC, c.msgSrvCh, c.terminalMap.removeTerminal)
 			if err := term.run(ctx); err != nil {
 				return nil, err
 			}
