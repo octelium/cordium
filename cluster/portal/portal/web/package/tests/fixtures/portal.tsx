@@ -513,6 +513,21 @@ window.fetch = async (url, init) => {
       result = item;
       break;
     }
+    case "ListTemplate":
+      result = {
+        items: [
+          {
+            metadata: { uid: "default-template", name: "default.default.alex" },
+            spec: {},
+            status: { spaceRef: { uid: "default-space", name: "default.alex" } },
+          },
+        ],
+      };
+      break;
+    case "CreateWorkspace":
+      workspace.status!.state = WsPB.Workspace_Status_State.STOPPED;
+      result = workspace;
+      break;
     case "UpdateWorkspace": {
       const { metadata, spec } = WsPB.Workspace.clone(input as WsPB.Workspace);
       workspace.metadata = metadata;

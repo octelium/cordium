@@ -972,6 +972,42 @@ describe("Portal navigation, Services and terminals", () => {
     assert.equal(await notice.count(), 0);
   });
 
+  it("opens the created Workspace when it cannot be started", async () => {
+    await loadRouter("/workspaces/create");
+    await page.evaluate(() => {
+      window.portalFixture.agent.startError = "The limit is reached";
+    });
+    await page.getByRole("button", { name: "Create & start" }).click();
+    await page.getByText("The limit is reached").waitFor();
+    await page
+      .getByRole("heading", { name: "Development workspace", exact: true })
+      .waitFor();
+    assert.equal(new URL(page.url()).pathname, "/workspaces/demo");
+
+    await page.evaluate(() => {
+      window.portalFixture.agent.startError = "";
+    });
+    await page
+      .getByRole("button", { name: "Start", exact: true })
+      .first()
+      .click();
+    await page.waitForFunction(
+      () =>
+        window.portalFixture.calls.filter(
+          ({ method }) => method === "StartWorkspace",
+        ).length === 2,
+    );
+    assert.equal(
+      await page.evaluate(
+        () =>
+          window.portalFixture.calls.filter(
+            ({ method }) => method === "CreateWorkspace",
+          ).length,
+      ),
+      1,
+    );
+  });
+
   it("uses Plus Jakarta Sans and JetBrains Mono with no trace of Ubuntu", async () => {
     await terminals();
     const fonts = await page.evaluate(async () => {

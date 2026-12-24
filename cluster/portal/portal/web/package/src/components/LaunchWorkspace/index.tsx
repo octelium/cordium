@@ -62,6 +62,20 @@ const LaunchForm = (props: {
 
   const templateVars = template.spec?.vars ?? [];
 
+  const mutationStart = useMutation({
+    mutationFn: async (item: WsPB.Workspace) => {
+      await client.startWorkspace(
+        WsPB.StartWorkspaceRequest.create({
+          workspaceRef: getResourceRef(item),
+          config: region
+            ? { vars: [], regionRef: MetaPB.ObjectReference.create({ name: region }) }
+            : undefined,
+        }),
+      );
+    },
+    onError,
+  });
+
   const mutation = useMutation({
     mutationFn: async () => {
       const payload = WsPB.Workspace.clone(req);
@@ -82,14 +96,7 @@ const LaunchForm = (props: {
       const { response } = await client.createWorkspace(payload);
 
       if (doStart) {
-        await client.startWorkspace(
-          WsPB.StartWorkspaceRequest.create({
-            workspaceRef: getResourceRef(response),
-            config: region
-              ? { vars: [], regionRef: MetaPB.ObjectReference.create({ name: region }) }
-              : undefined,
-          }),
-        );
+        await mutationStart.mutateAsync(response).catch(() => undefined);
       }
 
       return response;
