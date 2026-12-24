@@ -22,7 +22,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 
 	"github.com/octelium/cordium/cluster/common/devcontainers"
 	"github.com/octelium/cordium/cluster/common/devcontainers/dcfeatures"
@@ -201,6 +200,7 @@ func (s *Server) setupDevContainersFeatures(ctx context.Context) error {
 	}
 
 	features, err := dcfeatures.GetSortedFeatures(&dcfeatures.GetSortedFeaturesOpts{
+		FeaturesMap:  devcFeatureMap,
 		BasePath:     basePath,
 		ContainerEnv: s.env,
 		Workspace:    s.ws,
@@ -224,15 +224,12 @@ func (s *Server) setupDevContainersFeatures(ctx context.Context) error {
 
 		env := []*cordiumv1.Workspace_Spec_Runtime_Task_EnvVar{}
 		env = append(env, envCommon...)
-		varMap := getFeatureVariableMap(ftr.Spec.Options)
 
-		for k, v := range varMap {
-			if k != "" && v != "" {
-				env = append(env, &cordiumv1.Workspace_Spec_Runtime_Task_EnvVar{
-					Key:   strings.ToUpper(k),
-					Value: v,
-				})
-			}
+		for k, v := range ftr.EnvVars {
+			env = append(env, &cordiumv1.Workspace_Spec_Runtime_Task_EnvVar{
+				Key:   k,
+				Value: v,
+			})
 		}
 
 		if s.isFreshRun {
@@ -317,21 +314,4 @@ func getCodeBinary() (string, error) {
 	}
 
 	return "", errors.Errorf("Could not find code binary")
-}
-
-func getFeatureVariableMap(in map[string]any) map[string]string {
-	ret := make(map[string]string)
-
-	for k, v := range in {
-		switch v.(type) {
-		case string:
-			ret[k] = v.(string)
-		case int:
-			ret[k] = fmt.Sprintf("%d", v.(int))
-		case bool:
-			ret[k] = fmt.Sprintf("%t", v.(bool))
-		}
-	}
-
-	return ret
 }

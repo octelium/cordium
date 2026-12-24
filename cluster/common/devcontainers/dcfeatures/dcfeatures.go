@@ -51,32 +51,7 @@ func DownloadFeatures(ctx context.Context, o *GetFeaturesOpts) error {
 		return errors.Errorf("Could not install devcontainers features. Invalid opts")
 	}
 
-	featuresMap := make(map[string]any)
-
-	if len(o.FeaturesMap) > 0 {
-		for k, v := range o.FeaturesMap {
-			featuresMap[k] = v
-		}
-	}
-
-	if o.Workspace != nil &&
-		o.Workspace.Spec.Runtime != nil &&
-		o.Workspace.Spec.Runtime.Devcontainers != nil &&
-		len(o.Workspace.Spec.Runtime.Devcontainers.Features) > 0 {
-		for _, ftr := range o.Workspace.Spec.Runtime.Devcontainers.Features {
-
-			optMap := make(map[string]string)
-
-			for _, opt := range ftr.Options {
-				if opt.Key != "" && opt.Value != "" {
-					optMap[opt.Key] = opt.Value
-				}
-			}
-
-			featuresMap[ftr.Reference] = optMap
-		}
-	}
-
+	featuresMap := getFeaturesMap(o.FeaturesMap, o.Workspace)
 	if len(featuresMap) == 0 {
 		return nil
 	}
@@ -215,12 +190,14 @@ func (l *limitedReader) Read(p []byte) (int, error) {
 }
 
 type Feature struct {
-	Name string
-	Path string
-	Spec *Spec
+	Name    string
+	Path    string
+	Spec    *Spec
+	EnvVars map[string]string
 }
 
 type GetSortedFeaturesOpts struct {
+	FeaturesMap  map[string]any
 	BasePath     string
 	ContainerEnv []string
 	Workspace    *cordiumv1.Workspace
@@ -229,6 +206,7 @@ type GetSortedFeaturesOpts struct {
 func GetSortedFeatures(o *GetSortedFeaturesOpts) ([]*Feature, error) {
 	var features []*Feature
 	basePath := o.BasePath
+	optionsMap := getFeatureOptionsMap(o.FeaturesMap, o.Workspace)
 
 	zap.L().Debug("Sorting devcontainers features", zap.String("basePath", basePath))
 
@@ -261,11 +239,13 @@ func GetSortedFeatures(o *GetSortedFeaturesOpts) ([]*Feature, error) {
 				}
 
 				featurePath := filepath.Dir(path)
+				name := strings.TrimPrefix(featurePath, fmt.Sprintf("%s/", basePath))
 
 				features = append(features, &Feature{
-					Path: featurePath,
-					Name: strings.TrimPrefix(featurePath, fmt.Sprintf("%s/", basePath)),
-					Spec: spec,
+					Path:    featurePath,
+					Name:    name,
+					Spec:    spec,
+					EnvVars: getFeatureEnvVars(spec, optionsMap[name]),
 				})
 
 			}

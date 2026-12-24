@@ -26,6 +26,7 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/octelium/cordium/cluster/common/tests"
+	"github.com/octelium/octelium/apis/main/cordiumv1"
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/zap"
 )
@@ -210,6 +211,158 @@ func TestGetFeatureName(t *testing.T) {
 	} {
 		t.Run(tc.ref, func(t *testing.T) {
 			assert.Equal(t, tc.want, getFeatureName(tc.ref))
+		})
+	}
+}
+
+func TestGetOptionEnvVar(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want string
+	}{
+		{name: "version", want: "VERSION"},
+		{name: "nodeGypDependencies", want: "NODEGYPDEPENDENCIES"},
+		{name: "install-zsh", want: "INSTALL_ZSH"},
+		{name: "install.zsh plugins", want: "INSTALL_ZSH_PLUGINS"},
+		{name: "7zip", want: "_ZIP"},
+		{name: "__1name", want: "_NAME"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, getOptionEnvVar(tc.name))
+		})
+	}
+}
+
+func TestSortedFeaturesEnvVars(t *testing.T) {
+	base := t.TempDir()
+	for name, spec := range map[string]string{
+		"ghcr.io/devcontainers/features/node": `{
+			"id": "node",
+			"options": {
+				"version": {"type": "string", "proposals": ["lts", "22"], "default": "lts"},
+				"nodeGypDependencies": {"type": "boolean", "default": true},
+				"install-yarn": {"type": "boolean", "default": false},
+				"nvmVersion": {"type": "string", "default": ""},
+				"noDefault": {"type": "string"}
+			}
+		}`,
+		"ghcr.io/devcontainers/features/go": `{
+			"id": "go",
+			"options": {"version": {"type": "string", "default": "latest"}}
+		}`,
+		"registry.example.com:5000/team/base": `{"id": "base"}`,
+	} {
+		dir := filepath.Join(base, name)
+		assert.Nil(t, os.MkdirAll(dir, 0700))
+		assert.Nil(t, os.WriteFile(filepath.Join(dir, "devcontainer-feature.json"), []byte(spec), 0600))
+	}
+
+	node := "ghcr.io/devcontainers/features/node"
+	defaults := map[string]string{
+		"VERSION":             "lts",
+		"NODEGYPDEPENDENCIES": "true",
+		"INSTALL_YARN":        "false",
+		"NVMVERSION":          "",
+	}
+
+	getWorkspace := func(features ...*cordiumv1.Workspace_Spec_Runtime_Devcontainers_Feature) *cordiumv1.Workspace {
+		return &cordiumv1.Workspace{
+			Spec: &cordiumv1.Workspace_Spec{
+				Runtime: &cordiumv1.Workspace_Spec_Runtime{
+					Devcontainers: &cordiumv1.Workspace_Spec_Runtime_Devcontainers{
+						Features: features,
+					},
+				},
+			},
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		opts *GetSortedFeaturesOpts
+		ftr  string
+		want map[string]string
+	}{
+		{
+			name: "defaults",
+			opts: &GetSortedFeaturesOpts{},
+			ftr:  node,
+			want: defaults,
+		},
+		{
+			name: "empty options",
+			opts: &GetSortedFeaturesOpts{
+				FeaturesMap: map[string]any{node + ":1": map[string]any{}},
+			},
+			ftr:  node,
+			want: defaults,
+		},
+		{
+			name: "devcontainer options",
+			opts: &GetSortedFeaturesOpts{
+				FeaturesMap: map[string]any{
+					node + ":1": map[string]any{
+						"version":             float64(20),
+						"nodeGypDependencies": false,
+						"install-yarn":        true,
+						"extra.option":        "val",
+						"invalid":             map[string]any{"key": "val"},
+					},
+				},
+			},
+			ftr: node,
+			want: map[string]string{
+				"VERSION":             "20",
+				"NODEGYPDEPENDENCIES": "false",
+				"INSTALL_YARN":        "true",
+				"NVMVERSION":          "",
+				"EXTRA_OPTION":        "val",
+			},
+		},
+		{
+			name: "version as a string",
+			opts: &GetSortedFeaturesOpts{
+				FeaturesMap: map[string]any{
+					"ghcr.io/devcontainers/features/go:1": "1.27",
+				},
+			},
+			ftr:  "ghcr.io/devcontainers/features/go",
+			want: map[string]string{"VERSION": "1.27"},
+		},
+		{
+			name: "registry port",
+			opts: &GetSortedFeaturesOpts{
+				FeaturesMap: map[string]any{
+					"registry.example.com:5000/team/base:1": map[string]any{"name": "val"},
+				},
+			},
+			ftr:  "registry.example.com:5000/team/base",
+			want: map[string]string{"NAME": "val"},
+		},
+		{
+			name: "Workspace options",
+			opts: &GetSortedFeaturesOpts{
+				FeaturesMap: map[string]any{
+					"ghcr.io/devcontainers/features/go:1": "1.27",
+				},
+				Workspace: getWorkspace(&cordiumv1.Workspace_Spec_Runtime_Devcontainers_Feature{
+					Reference: "ghcr.io/devcontainers/features/go:1",
+					Options: []*cordiumv1.Workspace_Spec_Runtime_Devcontainers_Feature_Option{
+						{Key: "version", Value: "1.26"},
+						{Key: "empty"},
+					},
+				}),
+			},
+			ftr:  "ghcr.io/devcontainers/features/go",
+			want: map[string]string{"VERSION": "1.26"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.opts.BasePath = base
+			features, err := GetSortedFeatures(tc.opts)
+			assert.Nil(t, err)
+			assert.Len(t, features, 3)
+			assert.Equal(t, tc.want, getByName(features, tc.ftr).EnvVars)
 		})
 	}
 }
