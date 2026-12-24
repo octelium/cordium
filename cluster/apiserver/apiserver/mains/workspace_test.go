@@ -31,6 +31,7 @@ import (
 	"github.com/octelium/octelium/cluster/common/tests/tstuser"
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
+	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/octelium/octelium/pkg/grpcerr"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/stretchr/testify/assert"
@@ -781,4 +782,66 @@ func TestGenWorkspaceName(t *testing.T) {
 		_, err = srv.octeliumC.CordiumC().CreateWorkspace(ctx, ws)
 		assert.Nil(t, err)
 	}
+}
+
+func TestWorkspaceLimitKeepsSpec(t *testing.T) {
+	ctx := context.Background()
+
+	srv := &Server{}
+
+	newLimit := func(val uint32) *cordiumv1.Workspace_Spec_Limit {
+		return &cordiumv1.Workspace_Spec_Limit{
+			Cpu: &cordiumv1.Workspace_Spec_Limit_CPU{
+				Millicores: val,
+			},
+			Memory: &cordiumv1.Workspace_Spec_Limit_Memory{
+				Megabytes: val,
+			},
+			Storage: &cordiumv1.Workspace_Spec_Limit_Storage{
+				Megabytes: val,
+			},
+		}
+	}
+
+	ws := &cordiumv1.Workspace{
+		Metadata: &metav1.Metadata{},
+		Spec: &cordiumv1.Workspace_Spec{
+			Limit: newLimit(8000),
+		},
+		Status: &cordiumv1.Workspace_Status{},
+	}
+
+	spc := &cordiumv1.Space{
+		Metadata: &metav1.Metadata{},
+		Spec: &cordiumv1.Space_Spec{
+			Limit: &cordiumv1.Space_Spec_Limit{
+				MaxLimit: newLimit(4000),
+			},
+		},
+		Status: &cordiumv1.Space_Status{
+			Type: cordiumv1.Space_Status_ORGANIZATION,
+		},
+	}
+
+	cc := &cordiumv1.ClusterConfig{
+		Spec: &cordiumv1.ClusterConfig_Spec{
+			Workspace: &cordiumv1.ClusterConfig_Spec_Workspace{
+				Limit: &cordiumv1.ClusterConfig_Spec_Workspace_Limit{
+					MaxLimit: newLimit(2000),
+				},
+			},
+		},
+	}
+
+	err := srv.setWorkspaceLimit(ctx, ws, spc, cc)
+	assert.Nil(t, err)
+	assert.True(t, pbutils.IsEqual(newLimit(2000), ws.Status.Limit))
+	assert.True(t, pbutils.IsEqual(newLimit(8000), ws.Spec.Limit))
+
+	cc.Spec.Workspace.Limit.MaxLimit = newLimit(16000)
+	spc.Spec.Limit = nil
+
+	err = srv.setWorkspaceLimit(ctx, ws, spc, cc)
+	assert.Nil(t, err)
+	assert.True(t, pbutils.IsEqual(newLimit(8000), ws.Status.Limit))
 }

@@ -272,15 +272,21 @@ func (s *Server) setWorkspaceLimit(ctx context.Context, ws *cordiumv1.Workspace,
 		return nil
 	} else if ws.Spec.Limit != nil {
 		if ws.Spec.Limit.Cpu != nil && ws.Spec.Limit.Cpu.Millicores != 0 {
-			ws.Status.Limit.Cpu = ws.Spec.Limit.Cpu
+			ws.Status.Limit.Cpu = &cordiumv1.Workspace_Spec_Limit_CPU{
+				Millicores: ws.Spec.Limit.Cpu.Millicores,
+			}
 		}
 
 		if ws.Spec.Limit.Memory != nil && ws.Spec.Limit.Memory.Megabytes != 0 {
-			ws.Status.Limit.Memory = ws.Spec.Limit.Memory
+			ws.Status.Limit.Memory = &cordiumv1.Workspace_Spec_Limit_Memory{
+				Megabytes: ws.Spec.Limit.Memory.Megabytes,
+			}
 		}
 
 		if ws.Spec.Limit.Storage != nil && ws.Spec.Limit.Storage.Megabytes != 0 {
-			ws.Status.Limit.Storage = ws.Spec.Limit.Storage
+			ws.Status.Limit.Storage = &cordiumv1.Workspace_Spec_Limit_Storage{
+				Megabytes: ws.Spec.Limit.Storage.Megabytes,
+			}
 		}
 	} else if ws.Status.TemplateRef != nil {
 		prj, err = s.octeliumC.CordiumC().GetTemplate(ctx,
@@ -291,29 +297,41 @@ func (s *Server) setWorkspaceLimit(ctx context.Context, ws *cordiumv1.Workspace,
 
 		if prj.Spec.Limit != nil {
 			if prj.Spec.Limit.Cpu != nil && prj.Spec.Limit.Cpu.Millicores != 0 {
-				ws.Status.Limit.Cpu = prj.Spec.Limit.Cpu
+				ws.Status.Limit.Cpu = &cordiumv1.Workspace_Spec_Limit_CPU{
+					Millicores: prj.Spec.Limit.Cpu.Millicores,
+				}
 			}
 
 			if prj.Spec.Limit.Memory != nil && prj.Spec.Limit.Memory.Megabytes != 0 {
-				ws.Status.Limit.Memory = prj.Spec.Limit.Memory
+				ws.Status.Limit.Memory = &cordiumv1.Workspace_Spec_Limit_Memory{
+					Megabytes: prj.Spec.Limit.Memory.Megabytes,
+				}
 			}
 
 			if prj.Spec.Limit.Storage != nil && prj.Spec.Limit.Storage.Megabytes != 0 {
-				ws.Status.Limit.Storage = prj.Spec.Limit.Storage
+				ws.Status.Limit.Storage = &cordiumv1.Workspace_Spec_Limit_Storage{
+					Megabytes: prj.Spec.Limit.Storage.Megabytes,
+				}
 			}
 		}
 	} else if org.Status.Type == cordiumv1.Space_Status_ORGANIZATION &&
 		org.Spec.Limit != nil && org.Spec.Limit.DefaultLimit != nil {
 		if org.Spec.Limit.DefaultLimit.Cpu != nil && org.Spec.Limit.DefaultLimit.Cpu.Millicores != 0 {
-			ws.Status.Limit.Cpu = org.Spec.Limit.DefaultLimit.Cpu
+			ws.Status.Limit.Cpu = &cordiumv1.Workspace_Spec_Limit_CPU{
+				Millicores: org.Spec.Limit.DefaultLimit.Cpu.Millicores,
+			}
 		}
 
 		if org.Spec.Limit.DefaultLimit.Memory != nil && org.Spec.Limit.DefaultLimit.Memory.Megabytes != 0 {
-			ws.Status.Limit.Memory = org.Spec.Limit.DefaultLimit.Memory
+			ws.Status.Limit.Memory = &cordiumv1.Workspace_Spec_Limit_Memory{
+				Megabytes: org.Spec.Limit.DefaultLimit.Memory.Megabytes,
+			}
 		}
 
 		if org.Spec.Limit.DefaultLimit.Storage != nil && org.Spec.Limit.DefaultLimit.Storage.Megabytes != 0 {
-			ws.Status.Limit.Storage = org.Spec.Limit.DefaultLimit.Storage
+			ws.Status.Limit.Storage = &cordiumv1.Workspace_Spec_Limit_Storage{
+				Megabytes: org.Spec.Limit.DefaultLimit.Storage.Megabytes,
+			}
 		}
 
 	}
