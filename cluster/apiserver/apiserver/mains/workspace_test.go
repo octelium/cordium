@@ -22,11 +22,13 @@ import (
 
 	"context"
 
+	"github.com/octelium/cordium/cluster/common/octeliumc"
 	"github.com/octelium/cordium/cluster/common/ovutils"
 	otests "github.com/octelium/cordium/cluster/common/tests"
 	"github.com/octelium/octelium/apis/main/cordiumv1"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
+	"github.com/octelium/octelium/apis/rsc/rcordiumv1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
 	"github.com/octelium/octelium/cluster/common/tests/tstuser"
@@ -36,6 +38,7 @@ import (
 	"github.com/octelium/octelium/pkg/grpcerr"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/stretchr/testify/assert"
+	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
@@ -940,4 +943,113 @@ func TestStartWorkspaceRegion(t *testing.T) {
 	_, err = start(&metav1.ObjectReference{Name: utilrand.GetRandomStringCanonical(8)})
 	assert.NotNil(t, err)
 	assert.True(t, grpcerr.IsNotFound(err), "%+v", err)
+}
+
+type tstConflictOcteliumC struct {
+	octeliumc.ClientInterface
+	cordiumC *tstConflictCordiumC
+}
+
+func (c *tstConflictOcteliumC) CordiumC() rcordiumv1.ResourceServiceClient {
+	return c.cordiumC
+}
+
+type tstConflictCordiumC struct {
+	rcordiumv1.ResourceServiceClient
+	conflicts int
+}
+
+func (c *tstConflictCordiumC) UpdateWorkspace(ctx context.Context,
+	ws *cordiumv1.Workspace, opts ...grpc.CallOption) (*cordiumv1.Workspace, error) {
+
+	if c.conflicts > 0 {
+		c.conflicts--
+
+		cur, err := c.ResourceServiceClient.GetWorkspace(ctx, &rmetav1.GetOptions{Uid: ws.Metadata.Uid})
+		if err != nil {
+			return nil, err
+		}
+
+		cur.Status.LastActivityAt = pbutils.Now()
+		if _, err := c.ResourceServiceClient.UpdateWorkspace(ctx, cur); err != nil {
+			return nil, err
+		}
+	}
+
+	return c.ResourceServiceClient.UpdateWorkspace(ctx, ws, opts...)
+}
+
+func TestStartStopWorkspaceConflict(t *testing.T) {
+	ctx := context.Background()
+
+	tst, err := otests.Initialize(nil)
+	assert.Nil(t, err, "%+v", err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	fakeC := tst.C
+	tstAllowAllOwnSpace(t, fakeC.OcteliumC)
+
+	cordiumC := &tstConflictCordiumC{
+		ResourceServiceClient: fakeC.OcteliumC.CordiumC(),
+	}
+
+	srv, err := NewServer(ctx, &tstConflictOcteliumC{
+		ClientInterface: fakeC.OcteliumC,
+		cordiumC:        cordiumC,
+	})
+	assert.Nil(t, err)
+
+	adminSrv := admin.NewServer(&admin.Opts{
+		OcteliumC:  fakeC.OcteliumC,
+		IsEmbedded: true,
+	})
+
+	usr, err := tstuser.NewUserWithType(fakeC.OcteliumC, adminSrv, nil, nil, corev1.User_Spec_HUMAN, corev1.Session_Status_CLIENTLESS)
+	assert.Nil(t, err)
+
+	ws, err := srv.CreateWorkspace(usr.Ctx(), &cordiumv1.Workspace{
+		Metadata: &metav1.Metadata{},
+		Spec:     &cordiumv1.Workspace_Spec{},
+		Status:   &cordiumv1.Workspace_Status{},
+	})
+	assert.Nil(t, err, "%+v", err)
+
+	countSessions := func() int {
+		itmList, err := fakeC.OcteliumC.CoreC().ListSession(ctx, &rmetav1.ListOptions{})
+		assert.Nil(t, err)
+		return len(itmList.Items)
+	}
+
+	nSessions := countSessions()
+
+	cordiumC.conflicts = 2
+	_, err = srv.StartWorkspace(usr.Ctx(), &cordiumv1.StartWorkspaceRequest{
+		WorkspaceRef: umetav1.GetObjectReference(ws),
+	})
+	assert.Nil(t, err, "%+v", err)
+	assert.Equal(t, 0, cordiumC.conflicts)
+	assert.Equal(t, nSessions+1, countSessions())
+
+	ws, err = srv.GetWorkspace(usr.Ctx(), &metav1.GetOptions{Uid: ws.Metadata.Uid})
+	assert.Nil(t, err)
+	assert.Equal(t, cordiumv1.Workspace_Status_INIT_REQUEST, ws.Status.State)
+	assert.Equal(t, 0, len(ws.Status.LastRuns))
+
+	cordiumC.conflicts = 1000
+	_, err = srv.StopWorkspace(usr.Ctx(), &cordiumv1.StopWorkspaceRequest{
+		WorkspaceRef: umetav1.GetObjectReference(ws),
+	})
+	assert.NotNil(t, err)
+	assert.True(t, grpcerr.IsResourceChanged(err), "%+v", err)
+
+	cordiumC.conflicts = 2
+	_, err = srv.StopWorkspace(usr.Ctx(), &cordiumv1.StopWorkspaceRequest{
+		WorkspaceRef: umetav1.GetObjectReference(ws),
+	})
+	assert.Nil(t, err, "%+v", err)
+
+	ws, err = srv.GetWorkspace(usr.Ctx(), &metav1.GetOptions{Uid: ws.Metadata.Uid})
+	assert.Nil(t, err)
+	assert.Equal(t, cordiumv1.Workspace_Status_STOPPING_REQUEST, ws.Status.State)
 }

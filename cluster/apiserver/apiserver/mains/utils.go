@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/octelium/cordium/cluster/apiserver/apiserver/commonw"
 	"github.com/octelium/octelium/apis/main/cordiumv1"
@@ -72,6 +73,28 @@ func (s *Server) getMemberSpaceFromSpaceRef(ctx context.Context, spaceRef *metav
 	}
 
 	return org, nil
+}
+
+const maxResourceChangedAttempts = 6
+
+func retryOnResourceChanged(ctx context.Context, fn func() error) error {
+	var err error
+	for i := range maxResourceChangedAttempts {
+		if err = fn(); err == nil || !grpcerr.IsResourceChanged(err) {
+			return err
+		}
+
+		zap.L().Debug("The resource has been concurrently changed. Trying again...",
+			zap.Int("attempt", i+1), zap.Error(err))
+
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(time.Duration(i+1) * 50 * time.Millisecond):
+		}
+	}
+
+	return err
 }
 
 func (s *Server) checkIsResourceOwnerOrSpaceOwner(ctx context.Context, resourceUserRef *metav1.ObjectReference, spaceRef *metav1.ObjectReference) error {

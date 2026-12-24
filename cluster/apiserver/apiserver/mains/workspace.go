@@ -556,6 +556,20 @@ func (s *Server) StartWorkspace(ctx context.Context, req *cordiumv1.StartWorkspa
 		return nil, err
 	}
 
+	var ret *cordiumv1.StartWorkspaceResponse
+	if err := retryOnResourceChanged(ctx, func() error {
+		ret, err = s.doStartWorkspace(ctx, i, req)
+		return err
+	}); err != nil {
+		return nil, err
+	}
+
+	return ret, nil
+}
+
+func (s *Server) doStartWorkspace(ctx context.Context, i *userctx.UserCtx,
+	req *cordiumv1.StartWorkspaceRequest) (*cordiumv1.StartWorkspaceResponse, error) {
+
 	cco, err := s.octeliumC.CordiumV1Utils().GetClusterConfig(ctx)
 	if err != nil {
 		return nil, err
@@ -758,25 +772,35 @@ func (s *Server) StopWorkspace(ctx context.Context, req *cordiumv1.StopWorkspace
 		return nil, err
 	}
 
+	if err := retryOnResourceChanged(ctx, func() error {
+		return s.doStopWorkspace(ctx, i, req)
+	}); err != nil {
+		return nil, err
+	}
+
+	return &cordiumv1.StopWorkspaceResponse{}, nil
+}
+
+func (s *Server) doStopWorkspace(ctx context.Context, i *userctx.UserCtx, req *cordiumv1.StopWorkspaceRequest) error {
 	ws, err := s.octeliumC.CordiumC().GetWorkspace(ctx, apivalidation.ObjectReferenceToRGetOptions(req.WorkspaceRef))
 	if err != nil {
-		return nil, serr.K8sNotFoundOrInternalWithErr(err)
+		return serr.K8sNotFoundOrInternalWithErr(err)
 	}
 
 	if ws.Status.UserRef == nil {
-		return nil, serr.Unauthorized("Workspace does not belong to a User")
+		return serr.Unauthorized("Workspace does not belong to a User")
 	}
 
 	if ws.Status.UserRef.Uid != i.Session.Status.UserRef.Uid {
-		return nil, serr.Unauthorized("Workspace not owned by the User")
+		return serr.Unauthorized("Workspace not owned by the User")
 	}
 
 	if ucordiumv1.ToWorkspace(ws).IsStopped() {
-		return nil, serr.InvalidArg("Workspace is already stopped")
+		return serr.InvalidArg("Workspace is already stopped")
 	}
 
 	if ucordiumv1.ToWorkspace(ws).IsStopping() {
-		return &cordiumv1.StopWorkspaceResponse{}, nil
+		return nil
 	}
 
 	ws.Status.State = cordiumv1.Workspace_Status_STOPPING_REQUEST
@@ -784,10 +808,10 @@ func (s *Server) StopWorkspace(ctx context.Context, req *cordiumv1.StopWorkspace
 
 	_, err = s.octeliumC.CordiumC().UpdateWorkspace(ctx, ws)
 	if err != nil {
-		return nil, serr.InternalWithErr(err)
+		return serr.InternalWithErr(err)
 	}
 
-	return &cordiumv1.StopWorkspaceResponse{}, nil
+	return nil
 }
 
 func (s *Server) UpdateWorkspace(ctx context.Context, req *cordiumv1.Workspace) (*cordiumv1.Workspace, error) {
