@@ -180,3 +180,59 @@ func TestActivityCtlPreservesNewerActivity(t *testing.T) {
 	assert.Nil(t, ctl.doCheck(t.Context()))
 	assert.True(t, newer.Equal(resources.workspace.Status.LastActivityAt.AsTime()))
 }
+
+type blockingActivityResources struct {
+	activityResources
+	getCh  chan struct{}
+	doneCh chan struct{}
+}
+
+func (c *blockingActivityResources) GetWorkspace(ctx context.Context, req *rmetav1.GetOptions, opts ...grpc.CallOption) (*cordiumv1.Workspace, error) {
+	c.getCh <- struct{}{}
+	<-c.doneCh
+	return c.activityResources.GetWorkspace(ctx, req, opts...)
+}
+
+func TestActivityCtlSetDuringCheck(t *testing.T) {
+	resources := &blockingActivityResources{
+		activityResources: activityResources{workspace: &cordiumv1.Workspace{Status: &cordiumv1.Workspace_Status{}}},
+		getCh:             make(chan struct{}),
+		doneCh:            make(chan struct{}),
+	}
+	ctl, err := NewActivityCtl(&volumeMountClient{resources: resources})
+	assert.Nil(t, err)
+	go ctl.startWsLoop(t.Context())
+
+	older := time.Now().Add(-time.Minute)
+	ctl.activityMap["workspace-uid"] = older
+
+	checkCh := make(chan error, 1)
+	go func() { checkCh <- ctl.doCheck(t.Context()) }()
+	<-resources.getCh
+
+	setCh := make(chan struct{})
+	go func() {
+		defer close(setCh)
+		for range cap(ctl.wsCh) * 2 {
+			ctl.Set("workspace-uid")
+		}
+	}()
+	select {
+	case <-setCh:
+	case <-time.After(3 * time.Second):
+		t.Error("Set is blocked by doCheck")
+	}
+
+	assert.Eventually(t, func() bool {
+		if !ctl.mu.TryLock() {
+			return false
+		}
+		defer ctl.mu.Unlock()
+		return ctl.activityMap["workspace-uid"].After(older)
+	}, time.Second, time.Millisecond)
+
+	close(resources.doneCh)
+	assert.Nil(t, <-checkCh)
+	assert.True(t, older.Equal(resources.workspace.Status.LastActivityAt.AsTime()))
+	assert.Equal(t, 1, len(ctl.activityMap))
+}

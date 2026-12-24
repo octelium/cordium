@@ -18,6 +18,7 @@ package wsutils
 
 import (
 	"context"
+	"maps"
 	"sync"
 	"time"
 
@@ -48,7 +49,12 @@ func NewActivityCtl(octeliumC octeliumc.ClientInterface) (*ActivityCtl, error) {
 }
 
 func (c *ActivityCtl) Set(workspaceUID string) {
-	c.wsCh <- workspaceUID
+	select {
+	case c.wsCh <- workspaceUID:
+	default:
+		zap.L().Debug("ActivityCtl: Dropping the activity of the Workspace",
+			zap.String("uid", workspaceUID))
+	}
 }
 
 func (c *ActivityCtl) Run(ctx context.Context) error {
@@ -92,8 +98,10 @@ func (c *ActivityCtl) startCheckLoop(ctx context.Context) {
 
 func (c *ActivityCtl) doCheck(ctx context.Context) error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	for wsUID, lastActivity := range c.activityMap {
+	activityMap := maps.Clone(c.activityMap)
+	c.mu.Unlock()
+
+	for wsUID, lastActivity := range activityMap {
 
 		zap.L().Debug("Updating last activity of Workspace",
 			zap.String("uid", wsUID), zap.Time("lastActivity", lastActivity))
@@ -103,7 +111,7 @@ func (c *ActivityCtl) doCheck(ctx context.Context) error {
 		})
 		if err != nil {
 			if grpcerr.IsNotFound(err) {
-				delete(c.activityMap, wsUID)
+				c.unset(wsUID, lastActivity)
 			} else {
 				zap.L().Warn("ActivityCtl: Could not get Workspace",
 					zap.String("uid", wsUID), zap.Error(err))
@@ -112,7 +120,7 @@ func (c *ActivityCtl) doCheck(ctx context.Context) error {
 		}
 
 		if !lastActivity.After(ws.Status.GetLastActivityAt().AsTime()) {
-			delete(c.activityMap, wsUID)
+			c.unset(wsUID, lastActivity)
 			continue
 		}
 
@@ -122,10 +130,19 @@ func (c *ActivityCtl) doCheck(ctx context.Context) error {
 			zap.L().Warn("ActivityCtl: Could not update Workspace",
 				zap.String("uid", wsUID), zap.Error(err))
 		} else {
-			delete(c.activityMap, wsUID)
+			c.unset(wsUID, lastActivity)
 		}
 
 	}
 
 	return nil
+}
+
+func (c *ActivityCtl) unset(wsUID string, lastActivity time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if cur, ok := c.activityMap[wsUID]; ok && cur.Equal(lastActivity) {
+		delete(c.activityMap, wsUID)
+	}
 }
