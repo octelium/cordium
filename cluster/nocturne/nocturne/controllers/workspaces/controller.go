@@ -120,18 +120,24 @@ func (c *Controller) isMyRegion(ws *cordiumv1.Workspace) bool {
 }
 
 func (c *Controller) OnAdd(ctx context.Context, ws *cordiumv1.Workspace) error {
-	if ws.Metadata.CreatedAt.AsTime().Add(1 * time.Minute).Before(time.Now()) {
-		zap.L().Debug("Most probably a stale Workspace. No need to start it")
-		return c.ResumeWorkspace(ctx, ws)
-	}
-
 	if !c.isMyRegion(ws) {
 		zap.L().Debug("Workspace is not in my region. No onAdd needed", zap.String("uid", ws.Metadata.Uid))
 		return nil
 	}
 
-	if ws.Status.State == cordiumv1.Workspace_Status_INIT_REQUEST {
+	switch ws.Status.State {
+	case cordiumv1.Workspace_Status_INIT_REQUEST:
 		return c.startWorkspace(ctx, ws)
+	case cordiumv1.Workspace_Status_STOPPING_REQUEST:
+		if err := c.ResumeWorkspace(ctx, ws); err != nil {
+			return err
+		}
+		return c.stopWorkspace(ctx, ws)
+	}
+
+	if ws.Metadata.CreatedAt.AsTime().Add(1 * time.Minute).Before(time.Now()) {
+		zap.L().Debug("Most probably a stale Workspace. No need to start it")
+		return c.ResumeWorkspace(ctx, ws)
 	}
 
 	if !ws.Spec.IsEphemeral {
@@ -321,7 +327,8 @@ func (c *Controller) OnUpdate(ctx context.Context, new, old *cordiumv1.Workspace
 
 	switch {
 	case new.Status.State == cordiumv1.Workspace_Status_INIT_REQUEST &&
-		old.Status.State == cordiumv1.Workspace_Status_STOPPED:
+		(old.Status.State != cordiumv1.Workspace_Status_INIT_REQUEST ||
+			new.Status.GetRun().GetId() != old.Status.GetRun().GetId()):
 		{
 			return c.startWorkspace(ctx, new)
 		}

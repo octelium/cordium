@@ -37,6 +37,7 @@ type watcher struct {
 	regionRef *metav1.ObjectReference
 	k8sC      kubernetes.Interface
 	ctl       *wscontroller.Controller
+	startedAt time.Time
 }
 
 func newWatcher(octeliumC octeliumc.ClientInterface, k8sC kubernetes.Interface,
@@ -50,6 +51,7 @@ func newWatcher(octeliumC octeliumc.ClientInterface, k8sC kubernetes.Interface,
 }
 
 func (c *watcher) run(ctx context.Context) error {
+	c.startedAt = time.Now()
 	go c.startWSLoop(ctx)
 	go c.startStorageLoop(ctx)
 	return nil
@@ -219,6 +221,9 @@ func (c *watcher) doHandleStalledState(ctx context.Context, ws *cordiumv1.Worksp
 
 	switch {
 	case ws.Status.State == cordiumv1.Workspace_Status_INIT_REQUEST:
+		if c.startedAt.After(currentStateAt) {
+			currentStateAt = c.startedAt
+		}
 		if time.Now().After(currentStateAt.Add(5 * time.Minute)) {
 			zap.L().Debug("Stale INITIALIZING_REQUEST state. Setting it to stopped",
 				zap.String("name", ws.Metadata.Name),

@@ -47,9 +47,17 @@ const ns = workspacecommon.K8sNS
 
 const volumeSnapshotAPIGroup = "snapshot.storage.k8s.io"
 
-const pvcRunIDLabel = "octelium.com/workspace-run-id"
+const runIDLabel = "octelium.com/workspace-run-id"
 
 func (c *Controller) doOnAdd(ctx context.Context, ws *cordiumv1.Workspace) error {
+
+	if isCreated, err := c.hasK8sResources(ctx, ws); err != nil {
+		return err
+	} else if isCreated {
+		zap.L().Debug("The k8s resources of the Workspace run are already created",
+			zap.String("name", ws.Metadata.Name))
+		return nil
+	}
 
 	zap.S().Debugf("Creating Workspace deployment for: %s", ws.Metadata.Name)
 
@@ -417,6 +425,7 @@ func (c *Controller) createK8sService(ctx context.Context,
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      getK8sRscName(ws),
 			Namespace: ns,
+			Labels:    getRunLabels(ws),
 			OwnerReferences: []metav1.OwnerReference{
 				*metav1.NewControllerRef(ownerCM, corev1.SchemeGroupVersion.WithKind("ConfigMap")),
 			},
@@ -478,6 +487,23 @@ func (c *Controller) getOwnerConfigMap(ws *cordiumv1.Workspace) *corev1.ConfigMa
 			"uid": ws.Metadata.Uid,
 		},
 	}
+}
+
+func (c *Controller) hasK8sResources(ctx context.Context, ws *cordiumv1.Workspace) (bool, error) {
+	runID := ws.Status.GetRun().GetId()
+	if runID == "" {
+		return false, nil
+	}
+
+	svc, err := c.k8sC.CoreV1().Services(ns).Get(ctx, getK8sRscName(ws), metav1.GetOptions{})
+	if err != nil {
+		if k8serr.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+
+	return svc.DeletionTimestamp == nil && svc.Labels[runIDLabel] == runID, nil
 }
 
 func getK8sRscName(ws *cordiumv1.Workspace) string {
@@ -551,7 +577,7 @@ func (c *Controller) setPersistentVolumeClaim(ctx context.Context, ws *cordiumv1
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      c.getPVCName(ws),
 			Namespace: ns,
-			Labels:    getPVCLabels(ws),
+			Labels:    getRunLabels(ws),
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
 
@@ -585,12 +611,12 @@ func (c *Controller) setPersistentVolumeClaim(ctx context.Context, ws *cordiumv1
 	return nil
 }
 
-func getPVCLabels(ws *cordiumv1.Workspace) map[string]string {
+func getRunLabels(ws *cordiumv1.Workspace) map[string]string {
 	ret := map[string]string{
 		"octelium.com/workspace-uid": ws.Metadata.Uid,
 	}
 	if runID := ws.Status.GetRun().GetId(); runID != "" {
-		ret[pvcRunIDLabel] = runID
+		ret[runIDLabel] = runID
 	}
 
 	return ret
@@ -603,7 +629,7 @@ func (c *Controller) checkEphemeralPVC(ctx context.Context, ws *cordiumv1.Worksp
 	}
 
 	if pvc.DeletionTimestamp == nil {
-		if pvc.Labels[pvcRunIDLabel] == ws.Status.GetRun().GetId() {
+		if pvc.Labels[runIDLabel] == ws.Status.GetRun().GetId() {
 			return nil
 		}
 

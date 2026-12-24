@@ -19,6 +19,7 @@ package controller
 import (
 	"fmt"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -589,6 +590,194 @@ func TestStartWorkspaceErrors(t *testing.T) {
 		_, err = ctl.k8sC.AppsV1().Deployments(ns).Get(ctx, getK8sRscName(ws), k8smetav1.GetOptions{})
 		assert.Nil(t, err)
 
+		err = wtchr.detach()
+		assert.Nil(t, err)
+		ctl.WaitUntilAllWatchersClosed()
+	})
+}
+
+type tstShutdownSupervisor struct {
+	tstSupervisor
+	shutdownN atomic.Int32
+}
+
+func (s *tstShutdownSupervisor) Shutdown(ctx context.Context,
+	req *ccordiumv1.ShutdownRequest) (*ccordiumv1.ShutdownResponse, error) {
+	s.shutdownN.Add(1)
+	return &ccordiumv1.ShutdownResponse{}, nil
+}
+
+func TestRestartedController(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tst, err := otests.Initialize(nil)
+	assert.Nil(t, err, "%+v", err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	fakeC := tst.C
+
+	sup := &tstShutdownSupervisor{}
+	startTestSupervisor(t, sup)
+
+	adminSrv := admin.NewServer(&admin.Opts{
+		OcteliumC:  fakeC.OcteliumC,
+		IsEmbedded: true,
+	})
+
+	usr, err := tstuser.NewUserWithType(fakeC.OcteliumC, adminSrv, nil, nil, corev1.User_Spec_HUMAN, corev1.Session_Status_CLIENT)
+	assert.Nil(t, err)
+
+	regionRef := &metav1.ObjectReference{
+		Name: utilrand.GetRandomStringCanonical(8),
+		Uid:  vutils.UUIDv4(),
+	}
+
+	createWorkspace := func(t *testing.T, state cordiumv1.Workspace_Status_State) *cordiumv1.Workspace {
+		ws, err := fakeC.OcteliumC.CordiumC().CreateWorkspace(ctx, &cordiumv1.Workspace{
+			Metadata: &metav1.Metadata{
+				Name: wsutils.GenWorkspaceName(),
+			},
+			Spec: &cordiumv1.Workspace_Spec{},
+			Status: &cordiumv1.Workspace_Status{
+				State:      state,
+				UserRef:    umetav1.GetObjectReference(usr.Usr),
+				SessionRef: umetav1.GetObjectReference(usr.Session),
+				RegionRef:  regionRef,
+				Run: &cordiumv1.Workspace_Status_Run{
+					Id: utilrand.GetRandomStringCanonical(8),
+				},
+			},
+		})
+		assert.Nil(t, err)
+		ws.Metadata.CreatedAt = pbutils.Timestamp(time.Now().Add(-1 * time.Hour))
+		return ws
+	}
+
+	getCreatedN := func(k8sC *k8sfake.Clientset, resource string) int {
+		ret := 0
+		for _, action := range k8sC.Actions() {
+			if action.Matches("create", resource) {
+				ret++
+			}
+		}
+		return ret
+	}
+
+	for num, name := range cordiumv1.Workspace_Status_State_name {
+		state := cordiumv1.Workspace_Status_State(num)
+
+		t.Run(name, func(t *testing.T) {
+			ws := createWorkspace(t, state)
+			sup.shutdownN.Store(0)
+
+			k8sC := k8sfake.NewClientset()
+			ctl := newTestController(ctx, t, fakeC, regionRef)
+			ctl.k8sC = k8sC
+
+			err := ctl.OnAdd(ctx, ws)
+			assert.Nil(t, err, "%+v", err)
+
+			wtchr := ctl.getWatcher(ws.Metadata.Uid)
+
+			switch state {
+			case cordiumv1.Workspace_Status_UNKNOWN, cordiumv1.Workspace_Status_STOPPED:
+				assert.Nil(t, wtchr)
+			default:
+				assert.NotNil(t, wtchr)
+				assert.Equal(t, state != cordiumv1.Workspace_Status_INIT_REQUEST, wtchr.isResumed)
+				err = wtchr.detach()
+				assert.Nil(t, err)
+			}
+
+			if state == cordiumv1.Workspace_Status_INIT_REQUEST {
+				assert.Equal(t, 1, getCreatedN(k8sC, "deployments"))
+				assert.Equal(t, 1, getCreatedN(k8sC, "services"))
+			} else {
+				assert.Equal(t, 0, getCreatedN(k8sC, "deployments"))
+			}
+
+			if state == cordiumv1.Workspace_Status_STOPPING_REQUEST {
+				assert.Equal(t, int32(1), sup.shutdownN.Load())
+			} else {
+				assert.Equal(t, int32(0), sup.shutdownN.Load())
+			}
+
+			ctl.WaitUntilAllWatchersClosed()
+		})
+	}
+
+	t.Run("the k8s resources of the same run are retained", func(t *testing.T) {
+		ws := createWorkspace(t, cordiumv1.Workspace_Status_INIT_REQUEST)
+		k8sC := k8sfake.NewClientset()
+		for _, resource := range []string{"configmaps", "deployments"} {
+			k8sC.PrependReactor("get", resource,
+				func(action k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, k8serr.NewForbidden(
+						schema.GroupResource{Resource: resource}, getK8sRscName(ws), fmt.Errorf("not allowed"))
+				})
+		}
+
+		start := func() {
+			ctl := newTestController(ctx, t, fakeC, regionRef)
+			ctl.k8sC = k8sC
+
+			err := ctl.OnAdd(ctx, ws)
+			assert.Nil(t, err, "%+v", err)
+
+			wtchr := ctl.getWatcher(ws.Metadata.Uid)
+			assert.NotNil(t, wtchr)
+			err = wtchr.detach()
+			assert.Nil(t, err)
+			ctl.WaitUntilAllWatchersClosed()
+		}
+
+		start()
+		start()
+		assert.Equal(t, 1, getCreatedN(k8sC, "configmaps"))
+		assert.Equal(t, 1, getCreatedN(k8sC, "deployments"))
+
+		err := k8sC.CoreV1().Services(ns).Delete(ctx, getK8sRscName(ws), k8smetav1.DeleteOptions{})
+		assert.Nil(t, err)
+		err = k8sC.AppsV1().Deployments(ns).Delete(ctx, getK8sRscName(ws), k8smetav1.DeleteOptions{})
+		assert.Nil(t, err)
+
+		start()
+		assert.Equal(t, 2, getCreatedN(k8sC, "configmaps"))
+		assert.Equal(t, 2, getCreatedN(k8sC, "deployments"))
+
+		ws.Status.Run.Id = utilrand.GetRandomStringCanonical(8)
+		err = k8sC.CoreV1().Services(ns).Delete(ctx, getK8sRscName(ws), k8smetav1.DeleteOptions{})
+		assert.Nil(t, err)
+		err = k8sC.AppsV1().Deployments(ns).Delete(ctx, getK8sRscName(ws), k8smetav1.DeleteOptions{})
+		assert.Nil(t, err)
+
+		start()
+		assert.Equal(t, 3, getCreatedN(k8sC, "configmaps"))
+		assert.Equal(t, 3, getCreatedN(k8sC, "deployments"))
+	})
+
+	t.Run("a new run is started even if the stopped state is missed", func(t *testing.T) {
+		ws := createWorkspace(t, cordiumv1.Workspace_Status_INIT_REQUEST)
+		old := pbutils.Clone(ws).(*cordiumv1.Workspace)
+		old.Status.State = cordiumv1.Workspace_Status_RUNNING
+		old.Status.Run.Id = utilrand.GetRandomStringCanonical(8)
+
+		k8sC := k8sfake.NewClientset()
+		ctl := newTestController(ctx, t, fakeC, regionRef)
+		ctl.k8sC = k8sC
+
+		err := ctl.OnUpdate(ctx, ws, ws)
+		assert.Nil(t, err)
+		assert.Nil(t, ctl.getWatcher(ws.Metadata.Uid))
+
+		err = ctl.OnUpdate(ctx, ws, old)
+		assert.Nil(t, err)
+		assert.Equal(t, 1, getCreatedN(k8sC, "deployments"))
+
+		wtchr := ctl.getWatcher(ws.Metadata.Uid)
+		assert.NotNil(t, wtchr)
 		err = wtchr.detach()
 		assert.Nil(t, err)
 		ctl.WaitUntilAllWatchersClosed()

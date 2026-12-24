@@ -142,6 +142,8 @@ func TestStalledState(t *testing.T) {
 		since          time.Duration
 		stoppingReason cordiumv1.Workspace_Status_StoppingReason
 
+		startedSince time.Duration
+
 		isChanged bool
 		isStopped bool
 
@@ -151,6 +153,20 @@ func TestStalledState(t *testing.T) {
 			name:                   "a stale init request is stopped",
 			state:                  cordiumv1.Workspace_Status_INIT_REQUEST,
 			since:                  6 * time.Minute,
+			isStopped:              true,
+			expectedStoppingReason: cordiumv1.Workspace_Status_STOPPING_REASON_ERROR,
+		},
+		{
+			name:         "a stale init request is retained after a restart",
+			state:        cordiumv1.Workspace_Status_INIT_REQUEST,
+			since:        6 * time.Minute,
+			startedSince: 1 * time.Minute,
+		},
+		{
+			name:                   "a stale init request is stopped long after a restart",
+			state:                  cordiumv1.Workspace_Status_INIT_REQUEST,
+			since:                  60 * time.Minute,
+			startedSince:           6 * time.Minute,
 			isStopped:              true,
 			expectedStoppingReason: cordiumv1.Workspace_Status_STOPPING_REASON_ERROR,
 		},
@@ -213,6 +229,11 @@ func TestStalledState(t *testing.T) {
 				cur.Status.State = cordiumv1.Workspace_Status_INITIALIZING
 				_, err = fakeC.OcteliumC.CordiumC().UpdateWorkspace(ctx, cur)
 				assert.Nil(t, err)
+			}
+
+			watcher.startedAt = time.Time{}
+			if tt.startedSince > 0 {
+				watcher.startedAt = time.Now().Add(-tt.startedSince)
 			}
 
 			err = watcher.doHandleStalledState(ctx, ws, cc)
