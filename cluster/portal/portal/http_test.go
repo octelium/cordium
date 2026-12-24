@@ -20,10 +20,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/PuerkitoBio/goquery"
 	"github.com/stretchr/testify/assert"
@@ -150,4 +152,12 @@ func TestRenderIndex(t *testing.T) {
 	var globals templateGlobals
 	assert.Nil(t, json.Unmarshal([]byte(globalsJSON), &globals))
 	assert.Equal(t, s.clusterDomain, globals.Cluster.Domain)
+}
+
+func TestHTTPServerTimeouts(t *testing.T) {
+	srv := newHTTPServer(http.NotFoundHandler())
+	assert.Equal(t, time.Duration(0), srv.WriteTimeout)
+	assert.Equal(t, time.Duration(0), srv.ReadTimeout)
+	assert.NotEqual(t, time.Duration(0), srv.ReadHeaderTimeout)
+	assert.NotEqual(t, time.Duration(0), srv.IdleTimeout)
 }

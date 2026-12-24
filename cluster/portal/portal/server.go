@@ -176,16 +176,7 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 
 	go func() {
-		srv := &http.Server{
-			Handler:           handler,
-			Addr:              vutils.ManagedServiceAddr,
-			WriteTimeout:      15 * time.Second,
-			ReadHeaderTimeout: 15 * time.Second,
-			IdleTimeout:       60 * time.Second,
-			MaxHeaderBytes:    32 * 1024,
-		}
-
-		err := srv.ListenAndServe()
+		err := newHTTPServer(handler).ListenAndServe()
 		zap.L().Warn("Portal HTTP server exited", zap.Error(err))
 
 		select {
@@ -195,6 +186,16 @@ func (s *Server) Run(ctx context.Context) error {
 	}()
 
 	return nil
+}
+
+func newHTTPServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		Addr:              vutils.ManagedServiceAddr,
+		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    32 * 1024,
+	}
 }
 
 func (s *Server) getHTTPHandler(ctx context.Context) (http.Handler, error) {
