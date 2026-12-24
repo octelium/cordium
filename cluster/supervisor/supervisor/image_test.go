@@ -17,6 +17,9 @@
 package supervisor
 
 import (
+	"context"
+	"os"
+	"path"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -59,4 +62,138 @@ func TestCheckPathWithin(t *testing.T) {
 			assert.NotNil(t, err, "path should be rejected: %q", arg)
 		}
 	})
+}
+
+func TestResolveBuildPaths(t *testing.T) {
+
+	const rootDir = "/octelium/workspace/repo"
+	const devcontainerDir = "/octelium/workspace/repo/.devcontainer"
+
+	for _, tc := range []struct {
+		name       string
+		workdir    string
+		dockerfile string
+		context    string
+
+		expected *buildPaths
+	}{
+		{
+			name:       "the default context",
+			workdir:    devcontainerDir,
+			dockerfile: "Dockerfile",
+			context:    ".",
+			expected: &buildPaths{
+				workdir:    devcontainerDir,
+				dockerfile: "/octelium/workspace/repo/.devcontainer/Dockerfile",
+				context:    devcontainerDir,
+			},
+		},
+		{
+			name:       "a parent context",
+			workdir:    devcontainerDir,
+			dockerfile: path.Join(devcontainerDir, "Dockerfile"),
+			context:    path.Join(devcontainerDir, ".."),
+			expected: &buildPaths{
+				workdir:    devcontainerDir,
+				dockerfile: "/octelium/workspace/repo/.devcontainer/Dockerfile",
+				context:    rootDir,
+			},
+		},
+		{
+			name:       "a parent Dockerfile",
+			workdir:    devcontainerDir,
+			dockerfile: "../Dockerfile",
+			context:    "..",
+			expected: &buildPaths{
+				workdir:    devcontainerDir,
+				dockerfile: "/octelium/workspace/repo/Dockerfile",
+				context:    rootDir,
+			},
+		},
+		{
+			name:    "no Dockerfile",
+			workdir: ".",
+			context: "src",
+			expected: &buildPaths{
+				workdir: rootDir,
+				context: "/octelium/workspace/repo/src",
+			},
+		},
+		{
+			name:       "a workdir outside the repository",
+			workdir:    "/octelium/workspace",
+			dockerfile: "Dockerfile",
+			context:    ".",
+		},
+		{
+			name:       "a Dockerfile outside the repository",
+			workdir:    devcontainerDir,
+			dockerfile: "../../Dockerfile",
+			context:    ".",
+		},
+		{
+			name:       "a context outside the repository",
+			workdir:    devcontainerDir,
+			dockerfile: "Dockerfile",
+			context:    "../..",
+		},
+		{
+			name:       "an absolute context outside the repository",
+			workdir:    devcontainerDir,
+			dockerfile: "Dockerfile",
+			context:    "/etc",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ret, err := resolveBuildPaths(rootDir, tc.workdir, tc.dockerfile, tc.context)
+			if tc.expected == nil {
+				assert.NotNil(t, err)
+				return
+			}
+			assert.Nil(t, err, "%+v", err)
+			assert.Equal(t, tc.expected, ret)
+		})
+	}
+}
+
+func TestComposeBuildPaths(t *testing.T) {
+	rootDir := t.TempDir()
+	devcontainerDir := path.Join(rootDir, ".devcontainer")
+	err := os.MkdirAll(devcontainerDir, 0755)
+	assert.Nil(t, err)
+
+	err = os.WriteFile(path.Join(devcontainerDir, "docker-compose.yml"), []byte(`
+services:
+  local:
+    build:
+      context: .
+  parent:
+    build:
+      context: ..
+      dockerfile: .devcontainer/Dockerfile
+  sub:
+    build:
+      context: app
+      dockerfile: Dockerfile.dev
+`), 0644)
+	assert.Nil(t, err)
+
+	prj, err := loadComposeFile(context.Background(), path.Join(devcontainerDir, "docker-compose.yml"))
+	assert.Nil(t, err, "%+v", err)
+
+	for _, tc := range []struct {
+		service    string
+		dockerfile string
+		context    string
+	}{
+		{"local", path.Join(devcontainerDir, "Dockerfile"), devcontainerDir},
+		{"parent", path.Join(devcontainerDir, "Dockerfile"), rootDir},
+		{"sub", path.Join(devcontainerDir, "app/Dockerfile.dev"), path.Join(devcontainerDir, "app")},
+	} {
+		build := prj.Services[tc.service].Build
+		ret, err := resolveBuildPaths(rootDir, devcontainerDir, getComposeDockerfilePath(build), build.Context)
+		assert.Nil(t, err, "%+v", err)
+		assert.Equal(t, tc.dockerfile, ret.dockerfile, tc.service)
+		assert.Equal(t, tc.context, ret.context, tc.service)
+	}
 }

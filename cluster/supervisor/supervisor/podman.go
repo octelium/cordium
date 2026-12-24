@@ -716,22 +716,11 @@ func (s *Server) buildImage(ctx context.Context, workdir, dockerfilePath, contex
 	ctx, cancelFn := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancelFn()
 
-	workdir, err := checkPathWithin(s.buildDir, workdir)
+	paths, err := resolveBuildPaths(s.buildDir, workdir, dockerfilePath, contextDir)
 	if err != nil {
 		return err
 	}
-
-	if dockerfilePath != "" {
-		dockerfilePath, err = checkPathWithin(workdir, dockerfilePath)
-		if err != nil {
-			return err
-		}
-	}
-
-	contextDir, err = checkPathWithin(workdir, contextDir)
-	if err != nil {
-		return err
-	}
+	workdir, dockerfilePath, contextDir = paths.workdir, paths.dockerfile, paths.context
 
 	zap.L().Debug("Starting building image",
 		zap.String("workDir", workdir),

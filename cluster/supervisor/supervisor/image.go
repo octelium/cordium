@@ -124,16 +124,7 @@ func (s *Server) prepareImageDockerCompose(ctx context.Context, devcontainerDir,
 		}
 	*/
 	// var dockerCompose DockerCompose
-	dir, filename := path.Split(path.Join(devcontainerDir, filePath))
-
-	prj, err := loader.LoadWithContext(ctx, types.ConfigDetails{
-		WorkingDir: path.Clean(dir),
-		ConfigFiles: []types.ConfigFile{
-			{
-				Filename: filename,
-			},
-		},
-	})
+	prj, err := loadComposeFile(ctx, path.Join(devcontainerDir, filePath))
 	if err != nil {
 		return errors.Errorf("Could not load dockerCompose file: %+v", err)
 	}
@@ -180,7 +171,7 @@ func (s *Server) prepareImageDockerCompose(ctx context.Context, devcontainerDir,
 		}
 	}
 
-	return s.buildImage(ctx, dirPath, svc.Build.Dockerfile, svc.Build.Context, args)
+	return s.buildImage(ctx, dirPath, getComposeDockerfilePath(svc.Build), svc.Build.Context, args)
 }
 
 func (s *Server) prepareImageFromRepository(ctx context.Context) error {
@@ -309,6 +300,64 @@ func checkPathWithin(baseDir, arg string) (string, error) {
 	}
 
 	return ret, nil
+}
+
+type buildPaths struct {
+	workdir    string
+	dockerfile string
+	context    string
+}
+
+func resolveBuildPaths(rootDir, workdir, dockerfilePath, contextDir string) (*buildPaths, error) {
+	var err error
+	ret := &buildPaths{}
+
+	ret.workdir, err = checkPathWithin(rootDir, workdir)
+	if err != nil {
+		return nil, err
+	}
+
+	resolve := func(arg string) (string, error) {
+		if !filepath.IsAbs(arg) {
+			arg = filepath.Join(ret.workdir, arg)
+		}
+		return checkPathWithin(rootDir, arg)
+	}
+
+	if dockerfilePath != "" {
+		ret.dockerfile, err = resolve(dockerfilePath)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	ret.context, err = resolve(contextDir)
+	if err != nil {
+		return nil, err
+	}
+
+	return ret, nil
+}
+
+func loadComposeFile(ctx context.Context, filePath string) (*types.Project, error) {
+	return loader.LoadWithContext(ctx, types.ConfigDetails{
+		WorkingDir: path.Dir(filePath),
+		ConfigFiles: []types.ConfigFile{
+			{
+				Filename: filePath,
+			},
+		},
+	}, func(o *loader.Options) {
+		o.SetProjectName("workspace", false)
+	})
+}
+
+func getComposeDockerfilePath(build *types.BuildConfig) string {
+	if build.Dockerfile == "" || filepath.IsAbs(build.Dockerfile) {
+		return build.Dockerfile
+	}
+
+	return filepath.Join(build.Context, build.Dockerfile)
 }
 
 func (s *Server) prepareImageFromGit(ctx context.Context) error {
