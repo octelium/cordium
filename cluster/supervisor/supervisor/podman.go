@@ -507,8 +507,6 @@ func (s *Server) doStartContainer(ctx context.Context) error {
 			return s.getCommandAsOctelium(ctx, "podman start workspace").Run()
 		}
 	*/
-
-	return nil
 }
 
 func (s *Server) doRunContainer(ctx context.Context, commonArgs []string, containerCmd []string) error {
