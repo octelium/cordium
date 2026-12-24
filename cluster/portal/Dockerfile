@@ -1,6 +1,6 @@
-FROM node AS builder-web
+FROM node:26.10.0 AS builder-web
 COPY cluster/portal/portal/web/package /build
-RUN cd /build && npm install && npm run build
+RUN cd /build && npm ci && npm run build
 
 FROM golang:1.27.5 AS builder
 RUN mkdir /build
