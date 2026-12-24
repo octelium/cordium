@@ -618,6 +618,25 @@ func (s *Server) setCmdAsUser(cmd *exec.Cmd) *exec.Cmd {
 	return cmd
 }
 
+func (s *Server) mkdirAllAsUser(dir string, perm os.FileMode) error {
+	dirs := []string{dir}
+	for cur := path.Dir(dir); !vutils.FSPathExists(cur); cur = path.Dir(cur) {
+		dirs = append(dirs, cur)
+	}
+
+	if err := os.MkdirAll(dir, perm); err != nil {
+		return err
+	}
+
+	for _, cur := range dirs {
+		if err := os.Chown(cur, s.userInfo.uid, s.userInfo.gid); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 func (s *Server) chownDirToUser(ctx context.Context, dir string) error {
 	cmdStr := fmt.Sprintf("chown -R %s:%s %s", s.userInfo.name, s.userInfo.group, dir)
 	cmd := s.getCmd(ctx, cmdStr)

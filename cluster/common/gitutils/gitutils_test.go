@@ -19,7 +19,9 @@ package gitutils
 import (
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -533,5 +535,36 @@ func TestLocalGitCloneCheckout(t *testing.T) {
 			assert.Nil(t, iter.ForEach(func(*object.Commit) error { count++; return nil }))
 			assert.Equal(t, tc.count, count)
 		})
+	}
+}
+
+func TestGetGitCmdUser(t *testing.T) {
+	usr, err := user.Lookup("nobody")
+	if err != nil {
+		t.Skip("no unprivileged user")
+	}
+	uid, err := strconv.Atoi(usr.Uid)
+	assert.Nil(t, err)
+
+	opts := &CloneOpts{
+		Repo: &cordiumv1.Workspace_Spec_Repository{
+			Url: "https://example.com/repo",
+		},
+		UserUID: uid,
+	}
+
+	{
+		cmd, err := getGitCmd(t.Context(), opts, "status")
+		assert.Nil(t, err, "%+v", err)
+		assert.Equal(t, usr.Uid, fmt.Sprintf("%d", cmd.SysProcAttr.Credential.Uid))
+		assert.Equal(t, usr.Gid, fmt.Sprintf("%d", cmd.SysProcAttr.Credential.Gid))
+		assert.Contains(t, cmd.Env, "HOME="+usr.HomeDir)
+	}
+
+	{
+		opts.UserUID = 0
+		cmd, err := getGitCmd(t.Context(), opts, "status")
+		assert.Nil(t, err, "%+v", err)
+		assert.Nil(t, cmd.SysProcAttr)
 	}
 }

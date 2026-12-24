@@ -73,6 +73,7 @@ func (s *Server) setupDotFiles(ctx context.Context) error {
 			Repo: &cordiumv1.Workspace_Spec_Repository{
 				Url: spec.Url,
 			},
+			UserUID: s.userInfo.uid,
 		}
 
 		if spec.Branch != "" {

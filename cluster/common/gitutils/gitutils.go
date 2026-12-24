@@ -335,6 +335,8 @@ func getGitCmd(ctx context.Context, o *CloneOpts, args ...string) (*exec.Cmd, er
 		cmd.SysProcAttr = &syscall.SysProcAttr{
 			Credential: &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid)},
 		}
+
+		cmd.Env = append(cmd.Env, fmt.Sprintf("HOME=%s", usr.HomeDir))
 	}
 
 	if o.Repo.Authentication != nil {

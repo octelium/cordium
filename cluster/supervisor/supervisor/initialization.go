@@ -114,7 +114,7 @@ func (s *Server) doInitialize() error {
 	if s.isFreshRun {
 		zap.L().Debug("Adding /workspace dir to be copied into Workspace container")
 		s.cpToContainer = append(s.cpToContainer, &cpInfo{
-			src: "/octelium/workspace",
+			src: "/octelium/workspace/.",
 			dst: "/workspace",
 		})
 	}

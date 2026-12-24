@@ -42,7 +42,7 @@ func (s *Server) doShallowCloneMainRepository(ctx context.Context) error {
 
 	repoPath := "/workspace/repo"
 
-	if err := os.MkdirAll(repoPath, 0700); err != nil {
+	if err := s.mkdirAllAsUser(repoPath, 0700); err != nil {
 		return err
 	}
 
@@ -163,7 +163,7 @@ func (s *Server) cloneAdditionalRepositoryGit(ctx context.Context,
 
 	repoPath := path.Join("/workspace/additional-repos", repo.Name)
 
-	if err := os.MkdirAll(repoPath, 0700); err != nil {
+	if err := s.mkdirAllAsUser(repoPath, 0700); err != nil {
 		return err
 	}
 
