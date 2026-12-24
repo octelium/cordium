@@ -329,12 +329,12 @@ func TestGetImageBuildFailure(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
 		defer cancel()
 		<-ctx.Done()
-		assert.NotNil(t, getImageBuildFailure(ctx).GetBuildTimeoutExceeded())
+		assert.NotNil(t, getImageBuildFailure(ctx, "").GetBuildTimeoutExceeded())
 	}
 	{
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		assert.NotNil(t, getImageBuildFailure(ctx).GetImageBuild())
+		assert.NotNil(t, getImageBuildFailure(ctx, "").GetImageBuild())
 	}
-	assert.NotNil(t, getImageBuildFailure(context.Background()).GetImageBuild())
+	assert.NotNil(t, getImageBuildFailure(context.Background(), "").GetImageBuild())
 }

@@ -271,6 +271,13 @@ func (s *Server) ListenEvent(req *ccordiumv1.ListenEventRequest, srv ccordiumv1.
 	sub := s.eventPublisher.subscribe()
 	defer s.eventPublisher.unsubscribe(sub.id)
 
+	for _, event := range sub.logHistory {
+		if err := srv.Send(event); err != nil {
+			return err
+		}
+	}
+	sub.logHistory = nil
+
 	for {
 		select {
 		case <-ctx.Done():

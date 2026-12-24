@@ -17,13 +17,11 @@
 package supervisor
 
 import (
-	"bufio"
 	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path"
 	"strings"
 	"time"
@@ -195,46 +193,6 @@ func (s *Server) pullImageFromLocal(ctx context.Context, imagePath string) error
 }
 */
 
-func (s *Server) cmdStdout(cmd *exec.Cmd, stdoutFn, stderrFn func([]byte)) error {
-	cmd.Stdout = nil
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		return errors.Errorf("Could not get pull image cmd stdout: %+v", err)
-	}
-	go func() {
-		scanner := bufio.NewScanner(stdoutPipe)
-		for scanner.Scan() {
-			if stdoutFn != nil {
-				dataI := scanner.Bytes()
-				data := make([]byte, len(dataI))
-				copy(data, dataI)
-				zap.L().Debug("cmd stdout", zap.String("data", string(data)))
-				stdoutFn(data)
-			}
-		}
-	}()
-
-	cmd.Stderr = nil
-	stderrPipe, err := cmd.StderrPipe()
-	if err != nil {
-		return errors.Errorf("Could not get pull image cmd stdout: %+v", err)
-	}
-	go func() {
-		scanner := bufio.NewScanner(stderrPipe)
-		for scanner.Scan() {
-			if stderrFn != nil {
-				dataI := scanner.Bytes()
-				data := make([]byte, len(dataI))
-				copy(data, dataI)
-				zap.L().Debug("cmd stderr", zap.String("data", string(data)))
-				stderrFn(data)
-			}
-		}
-	}()
-
-	return nil
-}
-
 func (s *Server) pullImageFromExternal(ctx context.Context, image string, auth *cordiumv1.Workspace_Spec_Image_Registry_Authentication) error {
 
 	if ldflags.IsTest() {
@@ -250,11 +208,13 @@ func (s *Server) pullImageFromExternal(ctx context.Context, image string, auth *
 	}
 
 	podmanRunArgs := []string{"pull"}
+	var secrets []string
 	if auth != nil {
 		if auth.Username != "" && auth.Password != nil && auth.Password.GetFromSecret() != "" {
 			if sec, err := ucordiumv1.ToSecretList(s.initReq.SecretList).GetByName(auth.Password.GetFromSecret()); err == nil {
-				podmanRunArgs = append(podmanRunArgs,
-					fmt.Sprintf("--creds=%s:%s", auth.Username, ucordiumv1.ToSecret(sec).GetValueStr()))
+				password := ucordiumv1.ToSecret(sec).GetValueStr()
+				secrets = append(secrets, password)
+				podmanRunArgs = append(podmanRunArgs, fmt.Sprintf("--creds=%s:%s", auth.Username, password))
 			}
 		}
 	}
@@ -269,21 +229,10 @@ func (s *Server) pullImageFromExternal(ctx context.Context, image string, auth *
 
 	zap.L().Debug("Pulling external image", zap.String("image", image))
 	cmd := s.getCommandAsOctelium(ctx, "podman", podmanRunArgs...)
-	if err := s.cmdStdout(cmd, func(data []byte) {
-		s.publishLog(data,
-			cordiumv1.ListenLogResponse_TYPE_PULLING_IMAGE, cordiumv1.ListenLogResponse_MODE_STDOUT)
-	}, func(data []byte) {
-		if ldflags.IsDev() {
-			s.publishLog(data,
-				cordiumv1.ListenLogResponse_TYPE_PULLING_IMAGE, cordiumv1.ListenLogResponse_MODE_STDERR)
-		}
-	}); err != nil {
-		return err
-	}
-
-	if err := cmd.Run(); err != nil {
+	if msg, err := s.runCmdWithLogs(cmd, cordiumv1.ListenLogResponse_TYPE_PULLING_IMAGE, secrets...); err != nil {
 		zap.L().Debug("image pull cmd error", zap.Error(err))
 		s.setFailure(&cordiumv1.Workspace_Status_Failure{
+			Message: msg,
 			Type: &cordiumv1.Workspace_Status_Failure_ImagePull_{
 				ImagePull: &cordiumv1.Workspace_Status_Failure_ImagePull{},
 			},
@@ -717,9 +666,10 @@ func (s *Server) copyToContainer(ctx context.Context) error {
 	return nil
 }
 
-func getImageBuildFailure(ctx context.Context) *cordiumv1.Workspace_Status_Failure {
+func getImageBuildFailure(ctx context.Context, message string) *cordiumv1.Workspace_Status_Failure {
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return &cordiumv1.Workspace_Status_Failure{
+			Message: message,
 			Type: &cordiumv1.Workspace_Status_Failure_BuildTimeoutExceeded_{
 				BuildTimeoutExceeded: &cordiumv1.Workspace_Status_Failure_BuildTimeoutExceeded{},
 			},
@@ -727,6 +677,7 @@ func getImageBuildFailure(ctx context.Context) *cordiumv1.Workspace_Status_Failu
 	}
 
 	return &cordiumv1.Workspace_Status_Failure{
+		Message: message,
 		Type: &cordiumv1.Workspace_Status_Failure_ImageBuild_{
 			ImageBuild: &cordiumv1.Workspace_Status_Failure_ImageBuild{},
 		},
@@ -774,22 +725,10 @@ func (s *Server) buildImage(ctx context.Context, workdir, dockerfilePath, contex
 
 	s.setStatus(cordiumv1.Workspace_Status_BUILDING_IMAGE)
 
-	if err := s.cmdStdout(cmd, func(data []byte) {
-		s.publishLog(data,
-			cordiumv1.ListenLogResponse_TYPE_BUILDING_IMAGE, cordiumv1.ListenLogResponse_MODE_STDOUT)
-	}, func(data []byte) {
-		if ldflags.IsDev() {
-			s.publishLog(data,
-				cordiumv1.ListenLogResponse_TYPE_BUILDING_IMAGE, cordiumv1.ListenLogResponse_MODE_STDERR)
-		}
-	}); err != nil {
-		return err
-	}
-
-	if err := cmd.Run(); err != nil {
+	if msg, err := s.runCmdWithLogs(cmd, cordiumv1.ListenLogResponse_TYPE_BUILDING_IMAGE); err != nil {
 		zap.L().Error("Could not run podman build cmd",
 			zap.Strings("args", podmanRunArgs), zap.Error(err))
-		s.setFailure(getImageBuildFailure(ctx))
+		s.setFailure(getImageBuildFailure(ctx, msg))
 		return err
 	}
 

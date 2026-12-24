@@ -18,6 +18,7 @@ package supervisor
 
 import (
 	"io"
+	"slices"
 	"sync"
 	"time"
 
@@ -28,9 +29,14 @@ import (
 	"go.uber.org/zap"
 )
 
+const maxLogHistoryBytes = 1024 * 1024
+
 type eventPublisher struct {
 	mu     sync.RWMutex
 	subMap map[string]*eventSubscription
+
+	logHistory      []*ccordiumv1.ListenEventResponse
+	logHistoryBytes int
 }
 
 func (p *eventPublisher) subscribe() *eventSubscription {
@@ -40,6 +46,7 @@ func (p *eventPublisher) subscribe() *eventSubscription {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	ret.logHistory = slices.Clone(p.logHistory)
 	p.subMap[ret.id] = ret
 	return ret
 }
@@ -51,8 +58,11 @@ func (p *eventPublisher) unsubscribe(id string) {
 }
 
 func (p *eventPublisher) publish(event *ccordiumv1.ListenEventResponse) {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.addToLogHistory(event)
+
 	for _, itm := range p.subMap {
 		select {
 		case itm.resp <- event:
@@ -62,9 +72,29 @@ func (p *eventPublisher) publish(event *ccordiumv1.ListenEventResponse) {
 	}
 }
 
+func (p *eventPublisher) addToLogHistory(event *ccordiumv1.ListenEventResponse) {
+	if event.GetListenLogResponse() == nil {
+		return
+	}
+
+	p.logHistory = append(p.logHistory, event)
+	p.logHistoryBytes += getLogEventBytes(event)
+
+	for p.logHistoryBytes > maxLogHistoryBytes && len(p.logHistory) > 1 {
+		p.logHistoryBytes -= getLogEventBytes(p.logHistory[0])
+		p.logHistory[0] = nil
+		p.logHistory = p.logHistory[1:]
+	}
+}
+
+func getLogEventBytes(event *ccordiumv1.ListenEventResponse) int {
+	return len(event.GetListenLogResponse().GetData()) + 64
+}
+
 type eventSubscription struct {
-	id   string
-	resp chan *ccordiumv1.ListenEventResponse
+	id         string
+	resp       chan *ccordiumv1.ListenEventResponse
+	logHistory []*ccordiumv1.ListenEventResponse
 }
 
 func (s *Server) runListenEventLoop() {
