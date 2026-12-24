@@ -256,3 +256,89 @@ func TestStalledState(t *testing.T) {
 		})
 	}
 }
+
+func TestMaxActiveDuration(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tst, err := otests.Initialize(nil)
+	assert.Nil(t, err, "%+v", err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	fakeC := tst.C
+
+	regionRef := &metav1.ObjectReference{
+		Name: utilrand.GetRandomStringCanonical(8),
+		Uid:  vutils.UUIDv4(),
+	}
+
+	watcher := newWatcher(fakeC.OcteliumC, fakeC.K8sC, regionRef, nil)
+
+	hours := func(arg uint32) *metav1.Duration {
+		return &metav1.Duration{
+			Type: &metav1.Duration_Hours{
+				Hours: arg,
+			},
+		}
+	}
+
+	for _, tt := range []struct {
+		name        string
+		maxDuration *metav1.Duration
+		runningFor  time.Duration
+		isBuild     bool
+		isStopped   bool
+	}{
+		{name: "exceeded", maxDuration: hours(4), runningFor: 5 * time.Hour, isStopped: true},
+		{name: "not exceeded", maxDuration: hours(4), runningFor: 3 * time.Hour},
+		{name: "unset", runningFor: 100 * time.Hour},
+		{name: "zero", maxDuration: hours(0), runningFor: 5 * time.Hour},
+		{name: "a build", maxDuration: hours(4), runningFor: 5 * time.Hour, isBuild: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ws, err := fakeC.OcteliumC.CordiumC().CreateWorkspace(ctx, &cordiumv1.Workspace{
+				Metadata: &metav1.Metadata{
+					Name: fmt.Sprintf("ws-%s", utilrand.GetRandomStringCanonical(6)),
+				},
+				Spec: &cordiumv1.Workspace_Spec{
+					Runtime: &cordiumv1.Workspace_Spec_Runtime{
+						Timeout: &cordiumv1.Workspace_Spec_Runtime_Timeout{
+							Mode: cordiumv1.Workspace_Spec_Runtime_Timeout_DISABLED,
+						},
+					},
+				},
+				Status: &cordiumv1.Workspace_Status{
+					State:             cordiumv1.Workspace_Status_RUNNING,
+					CurrentStateSetAt: pbutils.Timestamp(time.Now().Add(-tt.runningFor)),
+					LastRunningAt:     pbutils.Timestamp(time.Now().Add(-tt.runningFor)),
+					LastActivityAt:    pbutils.Now(),
+					RegionRef:         regionRef,
+					IsBuild:           tt.isBuild,
+				},
+			})
+			assert.Nil(t, err)
+
+			err = watcher.doHandleStalledState(ctx, ws, &cordiumv1.ClusterConfig{
+				Spec: &cordiumv1.ClusterConfig_Spec{
+					Workspace: &cordiumv1.ClusterConfig_Spec_Workspace{
+						Timeout: &cordiumv1.ClusterConfig_Spec_Workspace_Timeout{
+							MaxActiveDuration: tt.maxDuration,
+							AllowNoTimeout:    true,
+						},
+					},
+				},
+			})
+			assert.Nil(t, err, "%+v", err)
+
+			cur, err := fakeC.OcteliumC.CordiumC().GetWorkspace(ctx, &rmetav1.GetOptions{Uid: ws.Metadata.Uid})
+			assert.Nil(t, err)
+			if tt.isStopped {
+				assert.Equal(t, cordiumv1.Workspace_Status_STOPPING_REQUEST, cur.Status.State)
+				assert.Equal(t, cordiumv1.Workspace_Status_STOPPING_REASON_CLUSTER, cur.Status.StoppingReason)
+			} else {
+				assert.Equal(t, cordiumv1.Workspace_Status_RUNNING, cur.Status.State)
+			}
+		})
+	}
+}

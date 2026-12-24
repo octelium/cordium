@@ -233,6 +233,12 @@ func (c *watcher) doHandleStalledState(ctx context.Context, ws *cordiumv1.Worksp
 			return c.doHandleStalledStateInitializingOrStopping(ctx, ws)
 		}
 	case ws.Status.State == cordiumv1.Workspace_Status_RUNNING:
+		if isMaxActiveDurationExceeded(ws, cc) {
+			zap.L().Debug("Workspace max active duration exceeded. Stopping Workspace...",
+				zap.String("name", ws.Metadata.Name), zap.String("uid", ws.Metadata.Uid))
+			return c.doSetStateToStopping(ctx, ws)
+		}
+
 		if err := c.doHandleInactiveRunning(ctx, ws, cc, c.getTimeout(ws, cc)); err != nil {
 			return err
 		}
@@ -301,6 +307,21 @@ func (c *watcher) doHandleStalledStateInitializingOrStopping(ctx context.Context
 	}
 
 	return nil
+}
+
+func isMaxActiveDurationExceeded(ws *cordiumv1.Workspace, cc *cordiumv1.ClusterConfig) bool {
+	if ws.Status.IsBuild || !ws.Status.LastRunningAt.IsValid() {
+		return false
+	}
+
+	maxDuration := cc.Spec.GetWorkspace().GetTimeout().GetMaxActiveDuration()
+	if maxDuration == nil {
+		return false
+	}
+
+	duration := umetav1.ToDuration(maxDuration).ToGo()
+
+	return duration > 0 && time.Now().After(ws.Status.LastRunningAt.AsTime().Add(duration))
 }
 
 func (c *watcher) doHandleInactiveRunning(ctx context.Context,
