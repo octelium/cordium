@@ -50,11 +50,12 @@ type netTun struct {
 	dispatcher     stack.NetworkDispatcher
 	events         chan tun.Event
 	incomingPacket chan *bufferv2.View
+	doneCh         chan struct{}
 
 	hasV4 bool
 	hasV6 bool
 
-	mu       sync.Mutex
+	mu       sync.RWMutex
 	isClosed bool
 }
 
@@ -62,10 +63,14 @@ type endpoint netTun
 type Net netTun
 
 func (e *endpoint) Attach(dispatcher stack.NetworkDispatcher) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	e.dispatcher = dispatcher
 }
 
 func (e *endpoint) IsAttached() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	return e.dispatcher != nil
 }
 
@@ -92,8 +97,20 @@ func (*endpoint) LinkAddress() tcpip.LinkAddress {
 func (*endpoint) Wait() {}
 
 func (e *endpoint) WritePacket(pkt *stack.PacketBuffer) tcpip.Error {
-	e.incomingPacket <- pkt.ToView()
-	return nil
+	select {
+	case <-e.doneCh:
+		return &tcpip.ErrClosedForSend{}
+	default:
+	}
+
+	view := pkt.ToView()
+	select {
+	case e.incomingPacket <- view:
+		return nil
+	case <-e.doneCh:
+		view.Release()
+		return &tcpip.ErrClosedForSend{}
+	}
 }
 
 func (e *endpoint) WriteRawPacket(*stack.PacketBuffer) tcpip.Error {
@@ -104,8 +121,10 @@ func (*endpoint) ParseHeader(*stack.PacketBuffer) bool { return true }
 
 func (e *endpoint) WritePackets(pbs stack.PacketBufferList) (int, tcpip.Error) {
 	lst := pbs.AsSlice()
-	for _, pkt := range lst {
-		e.WritePacket(pkt)
+	for i, pkt := range lst {
+		if err := e.WritePacket(pkt); err != nil {
+			return i, err
+		}
 	}
 	return len(lst), nil
 }
@@ -149,6 +168,7 @@ func createNetstackTUN(v4addr *net.IPNet) (*netTun, error) {
 		stack:          stack.New(opts),
 		events:         make(chan tun.Event, 10),
 		incomingPacket: make(chan *bufferv2.View),
+		doneCh:         make(chan struct{}),
 		hasV4:          true,
 		hasV6:          false,
 	}
@@ -198,10 +218,14 @@ func (tun *netTun) BatchSize() int {
 }
 
 func (tun *netTun) Read(buf [][]byte, sizes []int, offset int) (int, error) {
-	view, ok := <-tun.incomingPacket
-	if !ok {
+	var view *bufferv2.View
+	select {
+	case <-tun.doneCh:
 		return 0, os.ErrClosed
+	case view = <-tun.incomingPacket:
 	}
+	defer view.Release()
+
 	n, err := view.Read(buf[0][offset:])
 	if err != nil {
 		return 0, err
@@ -211,6 +235,12 @@ func (tun *netTun) Read(buf [][]byte, sizes []int, offset int) (int, error) {
 }
 
 func (tun *netTun) Write(buffs [][]byte, offset int) (int, error) {
+	tun.mu.RLock()
+	dispatcher := tun.dispatcher
+	tun.mu.RUnlock()
+	if dispatcher == nil {
+		return 0, os.ErrClosed
+	}
 
 	for _, buf := range buffs {
 		packet := buf[offset:]
@@ -227,10 +257,11 @@ func (tun *netTun) Write(buffs [][]byte, offset int) (int, error) {
 
 		switch packet[0] >> 4 {
 		case 4:
-			tun.dispatcher.DeliverNetworkPacket(ipv4.ProtocolNumber, pkb)
+			dispatcher.DeliverNetworkPacket(ipv4.ProtocolNumber, pkb)
 		case 6:
-			tun.dispatcher.DeliverNetworkPacket(ipv6.ProtocolNumber, pkb)
+			dispatcher.DeliverNetworkPacket(ipv6.ProtocolNumber, pkb)
 		}
+		pkb.DecRef()
 	}
 
 	return len(buffs), nil
@@ -242,19 +273,20 @@ func (tun *netTun) Flush() error {
 
 func (tun *netTun) Close() error {
 	tun.mu.Lock()
-	defer tun.mu.Unlock()
 	if tun.isClosed {
+		tun.mu.Unlock()
 		return nil
 	}
 	tun.isClosed = true
+	tun.mu.Unlock()
+
+	close(tun.doneCh)
 
 	tun.stack.RemoveNIC(1)
+	tun.stack.Close()
 
 	if tun.events != nil {
 		close(tun.events)
-	}
-	if tun.incomingPacket != nil {
-		close(tun.incomingPacket)
 	}
 	return nil
 }

@@ -23,7 +23,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -147,4 +149,117 @@ func TestNetstackWireGuard(t *testing.T) {
 		require.Nil(t, err)
 		assert.Equal(t, "response", string(buf[:n]))
 	})
+}
+
+func TestNetstackCloseWithTraffic(t *testing.T) {
+	_, addr, err := net.ParseCIDR("10.100.100.2/32")
+	require.Nil(t, err)
+
+	packetTun, err := createNetstackTUN(addr)
+	require.Nil(t, err)
+	packetConn, err := packetTun.GetNetstackNet().DialUDP(nil, &net.UDPAddr{
+		IP:   net.ParseIP("10.100.100.1"),
+		Port: 3001,
+	})
+	require.Nil(t, err)
+	go packetConn.Write([]byte("packet"))
+	packet := make([]byte, 1500)
+	sizes := make([]int, 1)
+	_, err = packetTun.Read([][]byte{packet}, sizes, 0)
+	require.Nil(t, err)
+	packet = packet[:sizes[0]]
+	assert.Nil(t, packetTun.Close())
+
+	for range 200 {
+		tundev, err := createNetstackTUN(addr)
+		require.Nil(t, err)
+
+		var wg sync.WaitGroup
+		stopCh := make(chan struct{})
+		run := func(fn func()) {
+			wg.Go(func() {
+				for {
+					select {
+					case <-stopCh:
+						return
+					default:
+						fn()
+					}
+				}
+			})
+		}
+
+		for range 4 {
+			conn, err := tundev.GetNetstackNet().DialUDP(nil, &net.UDPAddr{
+				IP:   net.ParseIP("10.100.100.1"),
+				Port: 3001,
+			})
+			require.Nil(t, err)
+			defer conn.Close()
+			run(func() {
+				conn.Write([]byte("request"))
+			})
+		}
+		run(func() {
+			tundev.Write([][]byte{packet}, 0)
+		})
+
+		readDoneCh := make(chan error, 1)
+		go func() {
+			buf := make([]byte, 1500)
+			sizes := make([]int, 1)
+			for {
+				if _, err := tundev.Read([][]byte{buf}, sizes, 0); err != nil {
+					readDoneCh <- err
+					return
+				}
+			}
+		}()
+
+		time.Sleep(time.Millisecond)
+		assert.Nil(t, tundev.Close())
+		assert.Nil(t, tundev.Close())
+		time.Sleep(time.Millisecond)
+		close(stopCh)
+		wg.Wait()
+
+		assert.ErrorIs(t, <-readDoneCh, os.ErrClosed)
+		_, err = tundev.Write([][]byte{packet}, 0)
+		assert.ErrorIs(t, err, os.ErrClosed)
+	}
+}
+
+func TestNetstackCloseWithoutReader(t *testing.T) {
+	_, addr, err := net.ParseCIDR("10.100.100.2/32")
+	require.Nil(t, err)
+	tundev, err := createNetstackTUN(addr)
+	require.Nil(t, err)
+
+	dialErrCh := make(chan error, 1)
+	go func() {
+		_, err := tundev.GetNetstackNet().DialTCP(&net.TCPAddr{
+			IP:   net.ParseIP("10.100.100.1"),
+			Port: 3000,
+		})
+		dialErrCh <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+
+	closeCh := make(chan error, 1)
+	go func() {
+		closeCh <- tundev.Close()
+	}()
+
+	for _, ch := range []chan error{closeCh, dialErrCh} {
+		select {
+		case err := <-ch:
+			if ch == dialErrCh {
+				assert.NotNil(t, err)
+			} else {
+				assert.Nil(t, err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("The network stack is still blocked")
+		}
+	}
 }
