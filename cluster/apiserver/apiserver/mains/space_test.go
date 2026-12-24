@@ -165,3 +165,65 @@ func TestSpace(t *testing.T) {
 		assert.Nil(t, err)
 	})
 }
+
+func TestDoCanOwnSpaceDenyRules(t *testing.T) {
+	ctx := context.Background()
+
+	tst, err := otests.Initialize(nil)
+	assert.Nil(t, err, "%+v", err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	srv, err := NewServer(ctx, tst.C.OcteliumC)
+	assert.Nil(t, err)
+
+	const allow = cordiumv1.ClusterConfig_Spec_Space_Ownership_Rule_ALLOW
+	const deny = cordiumv1.ClusterConfig_Spec_Space_Ownership_Rule_DENY
+
+	allowAll := &cordiumv1.ClusterConfig_Spec_Space_Ownership_Rule{
+		Effect: allow,
+		Condition: &cordiumv1.Condition{
+			Type: &cordiumv1.Condition_MatchAny{
+				MatchAny: true,
+			},
+		},
+	}
+
+	usr := &corev1.User{
+		Metadata: &metav1.Metadata{
+			Name: "usr1",
+		},
+		Spec: &corev1.User_Spec{},
+	}
+
+	for _, tc := range []struct {
+		name  string
+		rules []*cordiumv1.ClusterConfig_Spec_Space_Ownership_Rule
+		res   bool
+	}{
+		{"no rules", nil, false},
+		{"allowed", []*cordiumv1.ClusterConfig_Spec_Space_Ownership_Rule{allowAll}, true},
+		{"unmatched deny", []*cordiumv1.ClusterConfig_Spec_Space_Ownership_Rule{
+			allowAll, tstOwnSpaceRule(deny, `ctx.user.metadata.name == "usr2"`)}, true},
+		{"matched deny", []*cordiumv1.ClusterConfig_Spec_Space_Ownership_Rule{
+			allowAll, tstOwnSpaceRule(deny, `ctx.user.metadata.name == "usr1"`)}, false},
+		{"invalid deny", []*cordiumv1.ClusterConfig_Spec_Space_Ownership_Rule{
+			allowAll, tstOwnSpaceRule(deny, `ctx.user.metadata.name ==`)}, false},
+		{"invalid allow", []*cordiumv1.ClusterConfig_Spec_Space_Ownership_Rule{
+			tstOwnSpaceRule(allow, `ctx.user.metadata.name ==`)}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.res, srv.doCanOwnSpace(ctx, &cordiumv1.Space{
+				Metadata: &metav1.Metadata{},
+			}, usr, &cordiumv1.ClusterConfig{
+				Spec: &cordiumv1.ClusterConfig_Spec{
+					Space: &cordiumv1.ClusterConfig_Spec_Space{
+						Ownership: &cordiumv1.ClusterConfig_Spec_Space_Ownership{
+							Rules: tc.rules,
+						},
+					},
+				},
+			}))
+		})
+	}
+}

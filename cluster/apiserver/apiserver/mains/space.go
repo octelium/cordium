@@ -209,12 +209,14 @@ func (s *Server) doCanOwnSpace(ctx context.Context, space *cordiumv1.Space, usr 
 	for _, rule := range denyRules {
 		cond, err := ovutils.ToCoreCondition(rule.Condition)
 		if err != nil {
-			continue
+			zap.L().Warn("Could not get the condition of a Space ownership DENY rule. Denying...", zap.Error(err))
+			return false
 		}
 
 		isMatched, err := s.celEngine.EvalCondition(ctx, cond, reqCtxMap)
 		if err != nil {
-			continue
+			zap.L().Warn("Could not evaluate a Space ownership DENY rule. Denying...", zap.Error(err))
+			return false
 		}
 		if isMatched {
 			return false
