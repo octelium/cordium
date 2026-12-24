@@ -588,13 +588,12 @@ func (t *task) terminateProcessGroup(pid int) {
 
 		<-timer.C
 
-		t.mu.Lock()
-		hasExited := t.hasExited
-		t.mu.Unlock()
-
-		if !hasExited {
-			_ = syscall.Kill(-pid, syscall.SIGKILL)
+		if err := syscall.Kill(-pid, 0); err != nil {
+			return
 		}
+
+		zap.L().Debug("Task process group is still running. Killing it", zap.String("name", t.name))
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
 	}()
 }
 

@@ -17,6 +17,7 @@
 package workspace
 
 import (
+	"fmt"
 	"os"
 	"os/user"
 	"strconv"
@@ -31,6 +32,7 @@ import (
 	"github.com/octelium/cordium/cluster/common/wsutils"
 	"github.com/octelium/octelium/apis/cluster/ccordiumv1"
 	"github.com/octelium/octelium/apis/main/cordiumv1"
+	"github.com/octelium/octelium/pkg/utils/ldflags"
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/zap"
 )
@@ -309,4 +311,57 @@ func TestTaskOrphanedOutput(t *testing.T) {
 
 	assert.NotNil(t, lastResp.GetExit())
 	assert.Equal(t, int32(0), lastResp.GetExit().Code)
+}
+
+func TestTaskCloseKillsChildren(t *testing.T) {
+	oldTestMode := ldflags.TestMode
+	t.Cleanup(func() { ldflags.TestMode = oldTestMode })
+	ldflags.TestMode = "false"
+
+	tm := newTestTaskManager()
+
+	sub := tm.eventPublisher.subscribe()
+	defer tm.eventPublisher.unsubscribe(sub.id)
+
+	tsk, err := tm.newTask(&cordiumv1.Workspace_Spec_Runtime_Task{
+		Name: "children",
+		Run: `(trap '' TERM; exec sleep 60) >/dev/null 2>&1 &
+printf $!
+wait`,
+		Type:         cordiumv1.Workspace_Spec_Runtime_Task_POST_START,
+		IsBackground: true,
+	})
+	assert.Nil(t, err)
+
+	err = tsk.run(context.Background())
+	assert.Nil(t, err)
+
+	var pid int
+	select {
+	case event := <-sub.resp:
+		pid, err = strconv.Atoi(string(event.GetListenLogResponse().Data))
+		assert.Nil(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Could not receive the task output")
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+	})
+
+	time.Sleep(200 * time.Millisecond)
+	err = tsk.close()
+	assert.Nil(t, err)
+
+	isRunning := func() bool {
+		content, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		return err == nil && !strings.Contains(string(content), ") Z ")
+	}
+
+	for range 100 {
+		if !isRunning() {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	assert.False(t, isRunning())
 }
