@@ -161,7 +161,20 @@ func (c *Controller) doCreateWorkspaceSnapshot(ctx context.Context,
 			})
 	}
 
-	ws, tmpl := c.getWorkspaceSnapshotSources(ctx, snapshot)
+	ws, tmpl, err := c.getWorkspaceSnapshotSources(ctx, snapshot)
+	if err != nil {
+		if !grpcerr.IsNotFound(err) {
+			return nil, err
+		}
+
+		return nil, c.setWorkspaceSnapshotFailure(ctx, snapshot,
+			&cordiumv1.WorkspaceSnapshot_Status_Failure{
+				Message: "The Workspace does not exist",
+				Type: &cordiumv1.WorkspaceSnapshot_Status_Failure_SourceNotFound_{
+					SourceNotFound: &cordiumv1.WorkspaceSnapshot_Status_Failure_SourceNotFound{},
+				},
+			})
+	}
 
 	if snapshot.Status.Consistency == cordiumv1.WorkspaceSnapshot_Status_CONSISTENCY_CLEAN &&
 		!ucordiumv1.ToWorkspace(ws).IsStopped() {
@@ -204,31 +217,27 @@ func (c *Controller) doCreateWorkspaceSnapshot(ctx context.Context,
 }
 
 func (c *Controller) getWorkspaceSnapshotSources(ctx context.Context,
-	snapshot *cordiumv1.WorkspaceSnapshot) (*cordiumv1.Workspace, *cordiumv1.Template) {
+	snapshot *cordiumv1.WorkspaceSnapshot) (*cordiumv1.Workspace, *cordiumv1.Template, error) {
 
 	ws, err := c.octeliumC.CordiumC().GetWorkspace(ctx, &rmetav1.GetOptions{
 		Uid: snapshot.Status.WorkspaceRef.Uid,
 	})
 	if err != nil {
-		if !grpcerr.IsNotFound(err) {
-			zap.L().Warn("Could not get the Workspace of the WorkspaceSnapshot",
-				zap.String("name", snapshot.Metadata.Name), zap.Error(err))
-		}
-		return nil, nil
+		return nil, nil, err
 	}
 
 	if ws.Status.TemplateRef == nil {
-		return ws, nil
+		return ws, nil, nil
 	}
 
 	tmpl, err := c.octeliumC.CordiumC().GetTemplate(ctx, &rmetav1.GetOptions{
 		Uid: ws.Status.TemplateRef.Uid,
 	})
 	if err != nil {
-		return ws, nil
+		return ws, nil, nil
 	}
 
-	return ws, tmpl
+	return ws, tmpl, nil
 }
 
 func (c *Controller) setWorkspaceSnapshotStatus(ctx context.Context,

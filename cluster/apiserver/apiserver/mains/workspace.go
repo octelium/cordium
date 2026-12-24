@@ -535,6 +535,14 @@ func (s *Server) DeleteWorkspace(ctx context.Context, req *metav1.DeleteOptions)
 		return nil, serr.Unauthorized("Workspace is not owned by this User")
 	}
 
+	if snapshot, err := s.getCreatingWorkspaceSnapshot(ctx, ws); err != nil {
+		return nil, err
+	} else if snapshot != nil {
+		return nil, serr.InvalidArg(
+			"The Workspace cannot be deleted while its WorkspaceSnapshot: %s is still being taken",
+			snapshot.Metadata.Name)
+	}
+
 	if _, err := s.octeliumC.CordiumC().DeleteWorkspace(ctx, &rmetav1.DeleteOptions{Uid: ws.Metadata.Uid}); err != nil {
 		return nil, serr.InternalWithErr(err)
 	}

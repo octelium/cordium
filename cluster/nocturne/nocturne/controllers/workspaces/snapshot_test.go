@@ -265,6 +265,26 @@ func TestReconcileWorkspaceSnapshot(t *testing.T) {
 		assert.NotNil(t, cur.Status.Failure.GetSourceNotFound())
 	})
 
+	t.Run("a clean snapshot of a deleted Workspace fails", func(t *testing.T) {
+		ws := c.createWorkspace(ctx, t)
+		c.createPVC(ctx, t, ws)
+
+		snapshot := c.createSnapshot(ctx, t, ws, c.regionRef)
+		snapshot.Status.Consistency = cordiumv1.WorkspaceSnapshot_Status_CONSISTENCY_CLEAN
+
+		_, err := c.fakeC.OcteliumC.CordiumC().DeleteWorkspace(ctx, &rmetav1.DeleteOptions{
+			Uid: ws.Metadata.Uid,
+		})
+		assert.Nil(t, err, "%+v", err)
+
+		err = c.ctl.reconcileWorkspaceSnapshot(ctx, snapshot)
+		assert.Nil(t, err, "%+v", err)
+
+		cur := c.getSnapshot(ctx, t, snapshot)
+		assert.Equal(t, cordiumv1.WorkspaceSnapshot_Status_STATE_FAILED, cur.Status.State)
+		assert.NotNil(t, cur.Status.Failure.GetSourceNotFound())
+	})
+
 	t.Run("a snapshot becomes ready once the volume snapshot is readyToUse", func(t *testing.T) {
 		ws := c.createWorkspace(ctx, t)
 		c.createPVC(ctx, t, ws)

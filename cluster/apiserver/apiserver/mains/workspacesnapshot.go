@@ -37,6 +37,24 @@ import (
 
 const maxWorkspaceSnapshotsPerUser = 100
 
+func (s *Server) getCreatingWorkspaceSnapshot(ctx context.Context,
+	ws *cordiumv1.Workspace) (*cordiumv1.WorkspaceSnapshot, error) {
+
+	itmList, err := s.octeliumC.CordiumC().ListWorkspaceSnapshot(ctx,
+		ourscsrv.FilterByWorkspace(ws))
+	if err != nil {
+		return nil, serr.InternalWithErr(err)
+	}
+
+	for _, itm := range itmList.Items {
+		if ucordiumv1.ToWorkspaceSnapshot(itm).IsCreating() {
+			return itm, nil
+		}
+	}
+
+	return nil, nil
+}
+
 func (s *Server) CreateWorkspaceSnapshot(ctx context.Context,
 	req *cordiumv1.WorkspaceSnapshot) (*cordiumv1.WorkspaceSnapshot, error) {
 
@@ -124,20 +142,12 @@ func (s *Server) CreateWorkspaceSnapshot(ctx context.Context,
 		return nil, serr.InvalidArg("The Workspace does not have a persistent storage to be snapshotted yet")
 	}
 
-	{
-		itmList, err := s.octeliumC.CordiumC().ListWorkspaceSnapshot(ctx,
-			ourscsrv.FilterByWorkspace(ws))
-		if err != nil {
-			return nil, serr.InternalWithErr(err)
-		}
-
-		for _, itm := range itmList.Items {
-			if ucordiumv1.ToWorkspaceSnapshot(itm).IsCreating() {
-				return nil, grpcutils.AlreadyExists(
-					"The Workspace already has a WorkspaceSnapshot that is still being taken: %s",
-					itm.Metadata.Name)
-			}
-		}
+	if itm, err := s.getCreatingWorkspaceSnapshot(ctx, ws); err != nil {
+		return nil, err
+	} else if itm != nil {
+		return nil, grpcutils.AlreadyExists(
+			"The Workspace already has a WorkspaceSnapshot that is still being taken: %s",
+			itm.Metadata.Name)
 	}
 
 	item := &cordiumv1.WorkspaceSnapshot{

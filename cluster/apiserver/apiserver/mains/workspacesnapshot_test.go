@@ -395,6 +395,24 @@ func TestWorkspaceSnapshot(t *testing.T) {
 		assert.Equal(t, uint32(1000), cur.Status.Limit.Storage.Megabytes)
 	})
 
+	t.Run("a Workspace cannot be deleted while it is being snapshotted", func(t *testing.T) {
+		ws := setWorkspaceRan(t, createWorkspace(t))
+		snapshot := createSnapshot(t, ws)
+
+		_, err := srv.DeleteWorkspace(usr.Ctx(), &metav1.DeleteOptions{
+			Uid: ws.Metadata.Uid,
+		})
+		assert.NotNil(t, err)
+		assert.True(t, grpcerr.IsInvalidArg(err), "%+v", err)
+
+		setSnapshotReady(t, snapshot, 0)
+
+		_, err = srv.DeleteWorkspace(usr.Ctx(), &metav1.DeleteOptions{
+			Uid: ws.Metadata.Uid,
+		})
+		assert.Nil(t, err, "%+v", err)
+	})
+
 	t.Run("a stopped ephemeral Workspace cannot be snapshotted", func(t *testing.T) {
 		ws := setWorkspaceRan(t, createWorkspace(t))
 		ws.Spec.IsEphemeral = true
