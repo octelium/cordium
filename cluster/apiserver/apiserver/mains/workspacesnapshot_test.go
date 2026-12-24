@@ -395,6 +395,40 @@ func TestWorkspaceSnapshot(t *testing.T) {
 		assert.Equal(t, uint32(1000), cur.Status.Limit.Storage.Megabytes)
 	})
 
+	t.Run("a stopped ephemeral Workspace cannot be snapshotted", func(t *testing.T) {
+		ws := setWorkspaceRan(t, createWorkspace(t))
+		ws.Spec.IsEphemeral = true
+
+		for _, tc := range []struct {
+			state      cordiumv1.Workspace_Status_State
+			isRejected bool
+		}{
+			{cordiumv1.Workspace_Status_STOPPED, true},
+			{cordiumv1.Workspace_Status_RUNNING, false},
+		} {
+			ws.Status.State = tc.state
+			ws, err = fakeC.OcteliumC.CordiumC().UpdateWorkspace(ctx, ws)
+			assert.Nil(t, err, "%+v", err)
+
+			_, err = srv.CreateWorkspaceSnapshot(usr.Ctx(), &cordiumv1.WorkspaceSnapshot{
+				Metadata: &metav1.Metadata{
+					Name: utilrand.GetRandomStringCanonical(8),
+				},
+				Spec: &cordiumv1.WorkspaceSnapshot_Spec{},
+				Status: &cordiumv1.WorkspaceSnapshot_Status{
+					WorkspaceRef: umetav1.GetObjectReference(ws),
+				},
+			})
+			if tc.isRejected {
+				assert.NotNil(t, err)
+				assert.True(t, grpcerr.IsInvalidArg(err), "%+v", err)
+				assert.Contains(t, err.Error(), "Ephemeral Workspaces")
+			} else {
+				assert.Nil(t, err, "%+v", err)
+			}
+		}
+	})
+
 	t.Run("an ephemeral Workspace keeps its WorkspaceSnapshot alive", func(t *testing.T) {
 		ws := setWorkspaceRan(t, createWorkspace(t))
 		snapshot := setSnapshotReady(t, createSnapshot(t, ws), 0)

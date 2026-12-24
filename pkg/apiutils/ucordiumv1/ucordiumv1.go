@@ -233,7 +233,7 @@ func (w *Workspace) IsPreRunning() bool {
 }
 
 func (w *Workspace) IsActive() bool {
-	return w.IsPreRunning() || w.IsRunning() || w.IsStoppingOrStopped()
+	return w.IsPreRunning() || w.IsRunning() || w.IsStopping()
 }
 
 func (w *Workspace) IsInitializing() bool {
