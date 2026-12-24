@@ -44,6 +44,7 @@ import (
 
 const maxSizeStdout = 3 * 1024
 const maxSizeTermBuf = 500 * 1000
+const maxTerminals = 150
 
 type terminal struct {
 	id        string
@@ -136,6 +137,7 @@ func (s *Server) newTerminal(req *ccordiumv1.CreateTerminalRequest) (*terminal, 
 	}
 
 	if err := ret.setWinSize(uint16(req.Cols), uint16(req.Rows)); err != nil {
+		ret.close()
 		return nil, err
 	}
 
@@ -423,7 +425,7 @@ func (t *terminal) handleRecv(msg *ccordiumv1.StartTerminalRequest) error {
 func (t *terminal) waitAndClose(ctx context.Context) {
 	zap.S().Debugf("Starting waiting for shell to exit: %s", t.id)
 
-	waitCh := make(chan error)
+	waitCh := make(chan error, 1)
 	go func() {
 		err := t.cmd.Wait()
 		if err != nil {
@@ -488,7 +490,9 @@ func (t *terminal) close() error {
 	}
 
 	t.isClosed = true
-	t.cancelFn()
+	if t.cancelFn != nil {
+		t.cancelFn()
+	}
 
 	close(t.doneCh)
 
@@ -559,24 +563,23 @@ func (t *terminal) attach() (*terminalSubscription, []*ccordiumv1.ListenTerminal
 
 func (s *Server) CreateTerminal(ctx context.Context, req *ccordiumv1.CreateTerminalRequest) (*ccordiumv1.CreateTerminalResponse, error) {
 
-	if s.terminalSrv.len() > 150 {
-		return nil, grpcutils.InvalidArg("Too many Terminals")
-	}
-
 	term, err := s.newTerminal(req)
 	if err != nil {
 		zap.L().Warn("Could not create new terminal", zap.Error(err))
 		return nil, err
 	}
 
-	if err := term.run(context.Background()); err != nil {
-		zap.L().Warn("Could not run terminal", zap.Error(err))
+	if err := s.terminalSrv.add(term); err != nil {
+		term.close()
 		return nil, err
 	}
 
-	s.terminalSrv.mu.Lock()
-	s.terminalSrv.termMap[term.id] = term
-	s.terminalSrv.mu.Unlock()
+	if err := term.run(context.Background()); err != nil {
+		zap.L().Warn("Could not run terminal", zap.Error(err))
+		s.terminalSrv.delete(term.id)
+		term.close()
+		return nil, err
+	}
 
 	return &ccordiumv1.CreateTerminalResponse{
 		Id: term.id,
@@ -715,7 +718,13 @@ func (s *Server) WriteDataTerminal(ctx context.Context, req *ccordiumv1.WriteDat
 		return nil, grpcutils.InvalidArg("Data buffer size is too large")
 	}
 
-	term.stdinCh <- req.Data
+	select {
+	case term.stdinCh <- req.Data:
+	case <-term.doneCh:
+		return nil, grpcutils.InvalidArg("Terminal does not exist")
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 
 	return &ccordiumv1.WriteDataTerminalResponse{}, nil
 }

@@ -39,6 +39,7 @@ import (
 	"github.com/octelium/cordium/pkg/apiutils/ucordiumv1"
 	"github.com/octelium/octelium/apis/cluster/ccordiumv1"
 	"github.com/octelium/octelium/apis/main/cordiumv1"
+	"github.com/octelium/octelium/cluster/common/grpcutils"
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/pkg/utils/ldflags"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
@@ -930,6 +931,19 @@ func (s *terminalSrv) get(id string) (*terminal, bool) {
 	defer s.mu.RUnlock()
 	ret, ok := s.termMap[id]
 	return ret, ok
+}
+
+func (s *terminalSrv) add(term *terminal) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if len(s.termMap) >= maxTerminals {
+		return grpcutils.InvalidArg("Too many Terminals")
+	}
+
+	s.termMap[term.id] = term
+
+	return nil
 }
 
 func (s *terminalSrv) delete(id string) {

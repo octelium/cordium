@@ -17,6 +17,15 @@
 package workspace
 
 import (
+	"errors"
+	"fmt"
+	"os"
+	"os/user"
+	"path"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,6 +38,7 @@ import (
 	"github.com/octelium/octelium/apis/main/cordiumv1"
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/pkg/grpcerr"
+	"github.com/octelium/octelium/pkg/utils/ldflags"
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
@@ -689,4 +699,145 @@ func TestWriteDataTerminalSize(t *testing.T) {
 	})
 	assert.NotNil(t, err)
 	assert.True(t, grpcerr.IsInvalidArg(err))
+}
+
+func TestWriteDataTerminalBlocked(t *testing.T) {
+	srv := &Server{}
+	srv.terminalSrv.termMap = make(map[string]*terminal)
+	term := newTestTerminalWithoutShell(srv, "tst-abcd")
+
+	for range cap(term.stdinCh) {
+		term.stdinCh <- []byte("a")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	req := &ccordiumv1.WriteDataTerminalRequest{
+		Id:   term.id,
+		Data: []byte("a"),
+	}
+	_, err := srv.WriteDataTerminal(ctx, req)
+	assert.True(t, errors.Is(err, context.DeadlineExceeded))
+
+	close(term.doneCh)
+	_, err = srv.WriteDataTerminal(context.Background(), req)
+	assert.NotNil(t, err)
+	assert.True(t, grpcerr.IsInvalidArg(err))
+}
+
+func newTestTerminalServer(t *testing.T) *Server {
+	usr, err := user.Current()
+	assert.Nil(t, err)
+
+	ret := &Server{
+		initReq: &ccordiumv1.PrepareRequest{},
+		userInfo: &userInfo{
+			name:    usr.Username,
+			homeDir: usr.HomeDir,
+		},
+	}
+	ret.terminalSrv.termMap = make(map[string]*terminal)
+
+	return ret
+}
+
+func setTestMode(t *testing.T) {
+	oldTestMode := ldflags.TestMode
+	t.Cleanup(func() { ldflags.TestMode = oldTestMode })
+	ldflags.TestMode = "true"
+}
+
+func countOpenPTYs(t *testing.T) int {
+	entries, err := os.ReadDir("/proc/self/fd")
+	assert.Nil(t, err)
+
+	ret := 0
+	for _, entry := range entries {
+		target, err := os.Readlink(path.Join("/proc/self/fd", entry.Name()))
+		if err == nil && (strings.HasSuffix(target, "ptmx") || strings.HasPrefix(target, "/dev/pts/")) {
+			ret++
+		}
+	}
+
+	return ret
+}
+
+func TestCreateTerminalLimit(t *testing.T) {
+	setTestMode(t)
+	srv := newTestTerminalServer(t)
+
+	for i := range 148 {
+		newTestTerminalWithoutShell(srv, fmt.Sprintf("tst-a%03d", i))
+	}
+
+	var wg sync.WaitGroup
+	var created atomic.Int32
+	for range 10 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := srv.CreateTerminal(context.Background(), &ccordiumv1.CreateTerminalRequest{})
+			if err != nil {
+				assert.True(t, grpcerr.IsInvalidArg(err))
+				return
+			}
+			created.Add(1)
+			term, ok := srv.terminalSrv.get(resp.Id)
+			assert.True(t, ok)
+			t.Cleanup(func() {
+				term.killAndClose()
+				<-term.doneCh
+			})
+		}()
+	}
+	wg.Wait()
+
+	assert.Equal(t, int32(2), created.Load())
+	assert.Equal(t, 150, srv.terminalSrv.len())
+}
+
+func TestCreateTerminalFailure(t *testing.T) {
+	setTestMode(t)
+	srv := newTestTerminalServer(t)
+	t.Setenv("HOME", path.Join(t.TempDir(), "invalid"))
+
+	openPTYs := countOpenPTYs(t)
+	for range 5 {
+		_, err := srv.CreateTerminal(context.Background(), &ccordiumv1.CreateTerminalRequest{})
+		assert.NotNil(t, err)
+	}
+
+	assert.Equal(t, 0, srv.terminalSrv.len())
+	assert.LessOrEqual(t, countOpenPTYs(t), openPTYs)
+}
+
+func TestTerminalKillGoroutines(t *testing.T) {
+	setTestMode(t)
+	srv := newTestTerminalServer(t)
+
+	countWaiters := func() int {
+		buf := make([]byte, 4*1024*1024)
+		return strings.Count(string(buf[:runtime.Stack(buf, true)]), "(*terminal).waitAndClose.func1()")
+	}
+	waiters := countWaiters()
+
+	resp, err := srv.CreateTerminal(context.Background(), &ccordiumv1.CreateTerminalRequest{})
+	assert.Nil(t, err, "%+v", err)
+
+	term, ok := srv.terminalSrv.get(resp.Id)
+	assert.True(t, ok)
+	_, err = srv.RemoveTerminal(context.Background(), &ccordiumv1.RemoveTerminalRequest{
+		Id: resp.Id,
+	})
+	assert.Nil(t, err, "%+v", err)
+	<-term.doneCh
+
+	for range 50 {
+		if countWaiters() <= waiters {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	assert.LessOrEqual(t, countWaiters(), waiters)
 }
