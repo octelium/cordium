@@ -34,6 +34,33 @@ import (
 	"go.uber.org/zap"
 )
 
+func (s *Server) getSpaceFromSpaceRef(ctx context.Context, spaceRef *metav1.ObjectReference) (*cordiumv1.Space, error) {
+	if spaceRef == nil {
+		return nil, grpcutils.InvalidArg("SpaceRef is not provided")
+	}
+
+	spaceRef = getFullResourceRefSpace(ctx, spaceRef)
+
+	if err := apivalidation.CheckGetOptions(
+		apivalidation.ObjectReferenceToGetOptions(spaceRef),
+		&apivalidation.CheckGetOptionsOpts{
+			ParentsMust: 1,
+		}); err != nil {
+		return nil, err
+	}
+
+	org, err := s.octeliumC.CordiumC().GetSpace(ctx, apivalidation.ObjectReferenceToRGetOptions(spaceRef))
+	if err != nil {
+		return nil, serr.K8sNotFoundOrInternalWithErr(err)
+	}
+
+	if spaceRef.Uid != "" && spaceRef.Uid != org.Metadata.Uid {
+		return nil, grpcutils.InvalidArg("The name and UID of the SpaceRef do not match")
+	}
+
+	return org, nil
+}
+
 func (s *Server) getMemberSpaceFromSpaceRef(ctx context.Context, spaceRef *metav1.ObjectReference) (*cordiumv1.Space, error) {
 	if spaceRef == nil {
 		return nil, grpcutils.InvalidArg("SpaceRef is not provided")

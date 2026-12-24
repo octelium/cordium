@@ -164,3 +164,92 @@ func TestMembership(t *testing.T) {
 		assert.Nil(t, err, "%+v", err)
 	}
 }
+
+func TestCreateMembershipSpaceRef(t *testing.T) {
+
+	tst, err := otests.Initialize(nil)
+	assert.Nil(t, err, "%+v", err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	fakeC := tst.C
+	tstAllowAllOwnSpace(t, fakeC.OcteliumC)
+	srv, err := NewServer(context.Background(), fakeC.OcteliumC)
+	assert.Nil(t, err)
+	adminSrv := admin.NewServer(&admin.Opts{
+		OcteliumC:  fakeC.OcteliumC,
+		IsEmbedded: true,
+	})
+
+	newUser := func() *tstuser.User {
+		usr, err := tstuser.NewUserWithType(fakeC.OcteliumC, adminSrv, nil, nil, corev1.User_Spec_HUMAN, corev1.Session_Status_CLIENTLESS)
+		assert.Nil(t, err)
+		return usr
+	}
+
+	newSpace := func(usr *tstuser.User) *cordiumv1.Space {
+		org, err := srv.CreateSpace(usr.Ctx(), &cordiumv1.Space{
+			Metadata: &metav1.Metadata{
+				Name: fmt.Sprintf("%s.cordium", utilrand.GetRandomStringCanonical(8)),
+			},
+			Spec: &cordiumv1.Space_Spec{},
+		})
+		assert.Nil(t, err)
+		return org
+	}
+
+	usr := newUser()
+	victim := newUser()
+	target := newUser()
+
+	org := newSpace(usr)
+	orgVictim := newSpace(victim)
+
+	create := func(spaceRef *metav1.ObjectReference, target *tstuser.User) (*cordiumv1.Membership, error) {
+		return srv.CreateMembership(usr.Ctx(), &cordiumv1.CreateMembershipRequest{
+			SpaceRef: spaceRef,
+			UserType: &cordiumv1.CreateMembershipRequest_UserRef{
+				UserRef: umetav1.GetObjectReference(target.Usr),
+			},
+			Role: cordiumv1.CreateMembershipRequest_ADMIN,
+		})
+	}
+
+	_, err = create(&metav1.ObjectReference{
+		Name: org.Metadata.Name,
+		Uid:  orgVictim.Metadata.Uid,
+	}, target)
+	assert.NotNil(t, err)
+	assert.True(t, grpcerr.IsInvalidArg(err), "%+v", err)
+
+	_, err = create(&metav1.ObjectReference{
+		Name: orgVictim.Metadata.Name,
+		Uid:  org.Metadata.Uid,
+	}, target)
+	assert.NotNil(t, err)
+
+	for _, spaceRef := range []*metav1.ObjectReference{
+		{Name: orgVictim.Metadata.Name},
+		{Uid: orgVictim.Metadata.Uid},
+	} {
+		_, err = create(spaceRef, target)
+		assert.NotNil(t, err)
+		assert.True(t, grpcerr.IsUnauthorized(err), "%+v", err)
+	}
+
+	memList, err := srv.ListMembership(victim.Ctx(), &cordiumv1.ListMembershipOptions{
+		SpaceRef: umetav1.GetObjectReference(orgVictim),
+	})
+	assert.Nil(t, err)
+	assert.Equal(t, 1, len(memList.Items))
+
+	for _, spaceRef := range []*metav1.ObjectReference{
+		{Name: org.Metadata.Name},
+		{Uid: org.Metadata.Uid},
+		umetav1.GetObjectReference(org),
+	} {
+		mem, err := create(spaceRef, newUser())
+		assert.Nil(t, err, "%+v", err)
+		assert.Equal(t, org.Metadata.Uid, mem.Status.SpaceRef.Uid)
+	}
+}

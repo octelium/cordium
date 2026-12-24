@@ -40,24 +40,16 @@ const maxMembersPerSpace = 2000
 
 func (s *Server) CreateMembership(ctx context.Context, req *cordiumv1.CreateMembershipRequest) (*cordiumv1.Membership, error) {
 
-	if req.SpaceRef == nil {
-		return nil, grpcutils.InvalidArg("SpaceRef is not provided")
-	}
-	if err := apivalidation.CheckGetOptions(&metav1.GetOptions{
-		Name: req.SpaceRef.Name,
-		Uid:  req.SpaceRef.Uid,
-	}, &apivalidation.CheckGetOptionsOpts{
-		ParentsMust: 1,
-	}); err != nil {
+	org, err := s.getSpaceFromSpaceRef(ctx, req.SpaceRef)
+	if err != nil {
 		return nil, err
 	}
 
-	if err := commonw.CheckIsMemberAdmin(ctx, s.octeliumC, req.SpaceRef); err != nil {
+	if err := commonw.CheckIsMemberAdmin(ctx, s.octeliumC, umetav1.GetObjectReference(org)); err != nil {
 		return nil, err
 	}
 
 	var usr *corev1.User
-	var err error
 
 	switch req.UserType.(type) {
 	case *cordiumv1.CreateMembershipRequest_Email:
@@ -105,13 +97,6 @@ func (s *Server) CreateMembership(ctx context.Context, req *cordiumv1.CreateMemb
 		}
 	default:
 		return nil, grpcutils.InvalidArg("You must provide either a User email or a User Reference")
-	}
-
-	org, err := s.octeliumC.CordiumC().GetSpace(ctx, &rmetav1.GetOptions{
-		Uid: req.SpaceRef.Uid,
-	})
-	if err != nil {
-		return nil, serr.K8sNotFoundOrInternalWithErr(err)
 	}
 
 	i, err := commonw.GetUserCtx(ctx)
