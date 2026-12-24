@@ -68,6 +68,8 @@ type eventSubscription struct {
 }
 
 func (s *Server) runListenEventLoop() {
+	defer close(s.eventLoopDoneCh)
+
 	if err := s.startListenEvent(); err != nil {
 		if errors.Is(err, io.EOF) || grpcerr.IsUnavailable(err) {
 			return
@@ -78,7 +80,6 @@ func (s *Server) runListenEventLoop() {
 
 func (s *Server) startListenEvent() error {
 
-	errN := 0
 	flr, err := s.wsC.ListenEvent(s.ctxMain, &ccordiumv1.ListenEventRequest{})
 	if err != nil {
 		if errors.Is(err, io.EOF) {
@@ -100,12 +101,10 @@ func (s *Server) startListenEvent() error {
 					zap.L().Debug("Received EOF on listenEvent. Exiting the loop.")
 					return nil
 				}
-				errN = errN + 1
-				if errN > 100 {
-					return err
+				if s.ctxMain.Err() != nil {
+					return nil
 				}
-				time.Sleep(100 * time.Millisecond)
-				continue
+				return err
 			}
 
 			if err := s.handleEvent(msg); err != nil {

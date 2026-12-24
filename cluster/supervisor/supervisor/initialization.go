@@ -266,6 +266,8 @@ func (s *Server) doInitialize() error {
 		VolumeMounts:          req.VolumeMounts,
 	}
 
+	go s.runListenEventLoop()
+
 	zap.L().Debug("sending prepare request")
 
 	for i := range 30 {
@@ -281,8 +283,6 @@ func (s *Server) doInitialize() error {
 
 	s.wgPrivateKey = nil
 	zap.L().Debug("Successfully sent prepare request")
-
-	go s.runListenEventLoop()
 
 	zap.L().Debug("Successfully finished initialization")
 

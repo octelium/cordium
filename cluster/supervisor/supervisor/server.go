@@ -82,6 +82,7 @@ type Server struct {
 	status struct {
 		mu     sync.RWMutex
 		status cordiumv1.Workspace_Status_State
+		hasRun bool
 	}
 
 	statusSubscribersMap struct {
@@ -104,6 +105,7 @@ type Server struct {
 	initializeDoneCh      chan struct{}
 
 	wsAgentExitCh     chan error
+	eventLoopDoneCh   chan struct{}
 	apiShutdownCh     chan struct{}
 	initializationCh  chan error
 	storageExceededCh chan struct{}
@@ -175,6 +177,7 @@ func NewServer(ctx context.Context) (*Server, error) {
 		innerContainerCh:  make(chan error, 10),
 		shutdownAckCh:     make(chan struct{}, 10),
 		wsAgentExitCh:     make(chan error, 10),
+		eventLoopDoneCh:   make(chan struct{}),
 		initializationCh:  make(chan error, 10),
 		initializeDoneCh:  make(chan struct{}),
 		healthCheckCh:     make(chan error, 10),
@@ -368,6 +371,7 @@ func (s *Server) waitForTermInner(ctx context.Context) error {
 		zap.L().Debug("Health check error. Shutting down...", zap.Error(err))
 	case err := <-s.wsAgentExitCh:
 		zap.L().Debug("Workspace agent exited...", zap.Error(err))
+		s.setAgentExitFailure()
 	case err := <-s.initializationCh:
 		if err != nil {
 			zap.L().Debug("Workspace initialization err", zap.Error(err))

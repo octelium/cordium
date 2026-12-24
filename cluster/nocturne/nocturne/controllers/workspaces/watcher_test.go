@@ -1019,3 +1019,147 @@ func TestWatcherTransientErrors(t *testing.T) {
 
 	ctl.WaitUntilAllWatchersClosed()
 }
+
+func TestBuildResult(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tst, err := otests.Initialize(nil)
+	assert.Nil(t, err, "%+v", err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	fakeC := tst.C
+
+	regionRef := &metav1.ObjectReference{
+		Name: utilrand.GetRandomStringCanonical(8),
+		Uid:  vutils.UUIDv4(),
+	}
+
+	for _, tt := range []struct {
+		name       string
+		states     []cordiumv1.Workspace_Status_State
+		isCanceled bool
+		failure    *cordiumv1.Workspace_Status_Failure
+
+		expectedState cordiumv1.Template_Status_BuildInfo_Build_State
+		hasFailure    bool
+	}{
+		{
+			name: "a completed build is ready",
+			states: []cordiumv1.Workspace_Status_State{
+				cordiumv1.Workspace_Status_PREPARING,
+				cordiumv1.Workspace_Status_RUNNING,
+				cordiumv1.Workspace_Status_STOPPING,
+			},
+			expectedState: cordiumv1.Template_Status_BuildInfo_Build_STATE_READY,
+		},
+		{
+			name: "a build that never ran is failed",
+			states: []cordiumv1.Workspace_Status_State{
+				cordiumv1.Workspace_Status_PREPARING,
+				cordiumv1.Workspace_Status_STOPPING,
+			},
+			expectedState: cordiumv1.Template_Status_BuildInfo_Build_STATE_FAILED,
+			hasFailure:    true,
+		},
+		{
+			name: "a build with a failure is failed",
+			states: []cordiumv1.Workspace_Status_State{
+				cordiumv1.Workspace_Status_RUNNING,
+				cordiumv1.Workspace_Status_STOPPING,
+			},
+			failure: &cordiumv1.Workspace_Status_Failure{
+				Type: &cordiumv1.Workspace_Status_Failure_HealthCheck_{
+					HealthCheck: &cordiumv1.Workspace_Status_Failure_HealthCheck{},
+				},
+			},
+			expectedState: cordiumv1.Template_Status_BuildInfo_Build_STATE_FAILED,
+			hasFailure:    true,
+		},
+		{
+			name: "a canceled build is failed",
+			states: []cordiumv1.Workspace_Status_State{
+				cordiumv1.Workspace_Status_RUNNING,
+				cordiumv1.Workspace_Status_STOPPING,
+			},
+			isCanceled:    true,
+			expectedState: cordiumv1.Template_Status_BuildInfo_Build_STATE_FAILED,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			prevBuildID := utilrand.GetRandomStringCanonical(8)
+			buildID := utilrand.GetRandomStringCanonical(8)
+
+			tmpl, err := fakeC.OcteliumC.CordiumC().CreateTemplate(ctx, &cordiumv1.Template{
+				Metadata: &metav1.Metadata{
+					Name: utilrand.GetRandomStringCanonical(8),
+				},
+				Spec: &cordiumv1.Template_Spec{},
+				Status: &cordiumv1.Template_Status{
+					BuildInfo: &cordiumv1.Template_Status_BuildInfo{
+						Builds: []*cordiumv1.Template_Status_BuildInfo_Build{
+							{
+								Id:         buildID,
+								State:      cordiumv1.Template_Status_BuildInfo_Build_STATE_RUNNING,
+								IsCanceled: tt.isCanceled,
+							},
+							{
+								Id:    prevBuildID,
+								State: cordiumv1.Template_Status_BuildInfo_Build_STATE_READY,
+							},
+						},
+						CurrentRunningBuildID: buildID,
+						CurrentReadyBuildID:   prevBuildID,
+					},
+				},
+			})
+			assert.Nil(t, err)
+
+			ws, err := fakeC.OcteliumC.CordiumC().CreateWorkspace(ctx, &cordiumv1.Workspace{
+				Metadata: &metav1.Metadata{
+					Name: fmt.Sprintf("build-%s", utilrand.GetRandomStringCanonical(6)),
+					SystemLabels: map[string]string{
+						"build-id": buildID,
+					},
+				},
+				Spec: &cordiumv1.Workspace_Spec{},
+				Status: &cordiumv1.Workspace_Status{
+					State:       cordiumv1.Workspace_Status_INIT_REQUEST,
+					IsBuild:     true,
+					RegionRef:   regionRef,
+					TemplateRef: umetav1.GetObjectReference(tmpl),
+				},
+			})
+			assert.Nil(t, err)
+
+			ctl := newTestController(ctx, t, fakeC, regionRef)
+			wtchr, err := newStatusWatcher(ctl, ws, false)
+			assert.Nil(t, err)
+			wtchr.failure = tt.failure
+			wtchr.didResolveFailure = true
+
+			for _, state := range tt.states {
+				err = wtchr.doUpdateStatus(ctx, state)
+				assert.Nil(t, err)
+			}
+
+			err = wtchr.onStopped(ctx)
+			assert.Nil(t, err, "%+v", err)
+
+			cur, err := fakeC.OcteliumC.CordiumC().GetTemplate(ctx, &rmetav1.GetOptions{Uid: tmpl.Metadata.Uid})
+			assert.Nil(t, err)
+
+			bld := cur.Status.BuildInfo.Builds[0]
+			assert.Equal(t, tt.expectedState, bld.State)
+			assert.Equal(t, tt.hasFailure, bld.Failure != nil)
+			assert.Empty(t, cur.Status.BuildInfo.CurrentRunningBuildID)
+
+			if tt.expectedState == cordiumv1.Template_Status_BuildInfo_Build_STATE_READY {
+				assert.Equal(t, buildID, cur.Status.BuildInfo.CurrentReadyBuildID)
+			} else {
+				assert.Equal(t, prevBuildID, cur.Status.BuildInfo.CurrentReadyBuildID)
+			}
+		})
+	}
+}

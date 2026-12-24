@@ -23,6 +23,7 @@ import (
 
 	"github.com/octelium/octelium/apis/cluster/ccordiumv1"
 	"github.com/octelium/octelium/apis/main/cordiumv1"
+	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/octelium/octelium/pkg/utils/ldflags"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
@@ -133,4 +134,69 @@ func TestInitializeAfterShutdown(t *testing.T) {
 	assert.Nil(t, err)
 	assert.False(t, srv.isInitializeRequested)
 	assert.Nil(t, srv.initReq)
+}
+
+func TestAgentExit(t *testing.T) {
+	ctx := context.Background()
+
+	taskFailure := &cordiumv1.Workspace_Status_Failure{
+		Type: &cordiumv1.Workspace_Status_Failure_Task_{
+			Task: &cordiumv1.Workspace_Status_Failure_Task{
+				Name:     "build",
+				ExitCode: 3,
+			},
+		},
+	}
+
+	doExit := func(t *testing.T, fn func(srv *Server)) *cordiumv1.Workspace_Status_Failure {
+		srv := newTestShutdownServer(t)
+		srv.setWorkspaceState(cordiumv1.Workspace_Status_PREPARING)
+
+		_, err := srv.ShutdownAck(ctx, &ccordiumv1.ShutdownAckRequest{})
+		assert.Nil(t, err)
+
+		srv.wsAgentExitCh <- nil
+		fn(srv)
+
+		err = srv.waitForTermInner(ctx)
+		assert.Nil(t, err)
+		assert.Equal(t, cordiumv1.Workspace_Status_STOPPED, srv.getStatus())
+
+		return srv.getFailure()
+	}
+
+	t.Run("before running", func(t *testing.T) {
+		failure := doExit(t, func(srv *Server) {
+			close(srv.eventLoopDoneCh)
+		})
+		assert.NotNil(t, failure.GetStartupUnknown())
+	})
+
+	t.Run("before running and before listening to its events", func(t *testing.T) {
+		failure := doExit(t, func(srv *Server) {})
+		assert.NotNil(t, failure.GetStartupUnknown())
+	})
+
+	t.Run("the failure of the agent is received after its exit", func(t *testing.T) {
+		failure := doExit(t, func(srv *Server) {
+			go func() {
+				time.Sleep(200 * time.Millisecond)
+				srv.handleEvent(&ccordiumv1.ListenEventResponse{
+					Type: &ccordiumv1.ListenEventResponse_Failure{
+						Failure: taskFailure,
+					},
+				})
+				close(srv.eventLoopDoneCh)
+			}()
+		})
+		assert.True(t, pbutils.IsEqual(taskFailure, failure))
+	})
+
+	t.Run("after running", func(t *testing.T) {
+		failure := doExit(t, func(srv *Server) {
+			srv.setWorkspaceState(cordiumv1.Workspace_Status_RUNNING)
+			close(srv.eventLoopDoneCh)
+		})
+		assert.Nil(t, failure)
+	})
 }

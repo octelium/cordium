@@ -30,6 +30,7 @@ type eventPublisher struct {
 	mu          sync.RWMutex
 	subMap      map[string]*eventSubscription
 	sendTimeout time.Duration
+	lastFailure *ccordiumv1.ListenEventResponse
 }
 
 func newEventPublisher() *eventPublisher {
@@ -48,6 +49,9 @@ func (p *eventPublisher) subscribe() *eventSubscription {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.subMap[ret.id] = ret
+	if p.lastFailure != nil {
+		ret.resp <- p.lastFailure
+	}
 	return ret
 }
 
@@ -70,12 +74,15 @@ func (p *eventPublisher) unsubscribe(id string) {
 }
 
 func (p *eventPublisher) publish(event *ccordiumv1.ListenEventResponse) {
-	p.mu.RLock()
+	p.mu.Lock()
+	if event.GetFailure() != nil {
+		p.lastFailure = event
+	}
 	subs := make([]*eventSubscription, 0, len(p.subMap))
 	for _, itm := range p.subMap {
 		subs = append(subs, itm)
 	}
-	p.mu.RUnlock()
+	p.mu.Unlock()
 
 	for _, itm := range subs {
 		itm.send(event, p.sendTimeout)

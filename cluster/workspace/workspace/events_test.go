@@ -28,6 +28,7 @@ import (
 
 	"github.com/octelium/octelium/apis/cluster/ccordiumv1"
 	"github.com/octelium/octelium/apis/main/cordiumv1"
+	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/stretchr/testify/assert"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -431,4 +432,35 @@ func TestListenEvent(t *testing.T) {
 	assert.Eventually(t, func() bool {
 		return getTestSubscriptionLen(srv.eventPublisher) == 0
 	}, 5*time.Second, 10*time.Millisecond)
+}
+
+func TestEventPublisherLastFailure(t *testing.T) {
+	p := newEventPublisher()
+
+	failure := &ccordiumv1.ListenEventResponse{
+		Type: &ccordiumv1.ListenEventResponse_Failure{
+			Failure: &cordiumv1.Workspace_Status_Failure{
+				Type: &cordiumv1.Workspace_Status_Failure_Task_{
+					Task: &cordiumv1.Workspace_Status_Failure_Task{
+						Name:     "build",
+						ExitCode: 3,
+					},
+				},
+			},
+		},
+	}
+
+	p.publish(newTestLogEvent(0, 10))
+	early := p.subscribe()
+	defer p.unsubscribe(early.id)
+	assert.Equal(t, 0, len(early.resp))
+
+	p.publish(failure)
+	p.publish(newTestLogEvent(1, 10))
+	assert.Equal(t, 2, len(early.resp))
+
+	late := p.subscribe()
+	defer p.unsubscribe(late.id)
+	assert.Equal(t, 1, len(late.resp))
+	assert.True(t, pbutils.IsEqual(failure, <-late.resp))
 }

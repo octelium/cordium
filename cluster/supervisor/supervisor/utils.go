@@ -23,6 +23,7 @@ import (
 	"os/exec"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/octelium/octelium/apis/cluster/ccordiumv1"
 	"github.com/octelium/octelium/apis/main/cordiumv1"
@@ -73,6 +74,28 @@ func (s *Server) setFailure(failure *cordiumv1.Workspace_Status_Failure) {
 	}
 	zap.L().Debug("Setting failure", zap.Any("failure", failure))
 	s.failureWrp.failure = failure
+}
+
+func (s *Server) setAgentExitFailure() {
+	select {
+	case <-s.eventLoopDoneCh:
+	case <-s.ctxMain.Done():
+	case <-time.After(3 * time.Second):
+	}
+
+	s.status.mu.RLock()
+	hasRun := s.status.hasRun
+	s.status.mu.RUnlock()
+	if hasRun || s.getFailure() != nil {
+		return
+	}
+
+	zap.L().Warn("The Workspace agent exited before the Workspace was running")
+	s.setFailure(&cordiumv1.Workspace_Status_Failure{
+		Type: &cordiumv1.Workspace_Status_Failure_StartupUnknown_{
+			StartupUnknown: &cordiumv1.Workspace_Status_Failure_StartupUnknown{},
+		},
+	})
 }
 
 func (s *Server) sealFailure() {
@@ -289,6 +312,9 @@ func (s *Server) setStatus(st cordiumv1.Workspace_Status_State) {
 	}
 	zap.L().Debug("Setting status", zap.String("status", st.String()))
 	s.status.status = st
+	if st == cordiumv1.Workspace_Status_RUNNING {
+		s.status.hasRun = true
+	}
 	s.status.mu.Unlock()
 
 	for _, sub := range s.statusSubscribersMap.subscribersMap {

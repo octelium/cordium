@@ -1106,6 +1106,21 @@ func (c *statusWatcher) setStoppedResult(ctx context.Context) error {
 			return err
 		}
 
+		if failure == nil {
+			hasRun, err := c.hasRun(ctx)
+			if err != nil {
+				return err
+			}
+			if !hasRun {
+				failure = &cordiumv1.Workspace_Status_Failure{
+					Message: "The build was stopped before it was completed",
+					Type: &cordiumv1.Workspace_Status_Failure_StartupUnknown_{
+						StartupUnknown: &cordiumv1.Workspace_Status_Failure_StartupUnknown{},
+					},
+				}
+			}
+		}
+
 		if tmpl.Status.BuildInfo != nil {
 			runIdx := slices.IndexFunc(tmpl.Status.BuildInfo.Builds,
 				func(b *cordiumv1.Template_Status_BuildInfo_Build) bool {
@@ -1194,6 +1209,18 @@ func (c *statusWatcher) setStoppedResult(ctx context.Context) error {
 	*/
 
 	return nil
+}
+
+func (c *statusWatcher) hasRun(ctx context.Context) (bool, error) {
+	ws, err := c.octeliumC.CordiumC().GetWorkspace(ctx, &rmetav1.GetOptions{Uid: c.uid})
+	if err != nil {
+		if grpcerr.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+
+	return ws.Status.SuccessfulRuns > 0, nil
 }
 
 func (c *statusWatcher) getSessionRef(ctx context.Context) (*metav1.ObjectReference, error) {
