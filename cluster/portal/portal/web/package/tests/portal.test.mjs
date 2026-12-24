@@ -1008,6 +1008,44 @@ describe("Portal navigation, Services and terminals", () => {
     );
   });
 
+  it("reports the unknown Spaces and Templates of new Workspaces", async () => {
+    const launch = page.getByRole("button", { name: "Create & start" });
+    const calls = (name) =>
+      page.evaluate(
+        (name) =>
+          window.portalFixture.calls.filter(({ method }) => method === name)
+            .length,
+        name,
+      );
+    for (const [query, kind] of [
+      ["space=unknown.alex", "Space"],
+      ["template=unknown.default.alex", "Template"],
+    ]) {
+      await loadRouter(`/workspaces/create?${query}`);
+      await page.getByText(`${kind} not found`, { exact: true }).waitFor();
+      assert.equal(await calls(`Get${kind}`), 1);
+      assert.equal(await launch.count(), 0);
+      await screenshot(`create-workspace-unknown-${kind.toLowerCase()}`);
+      await page.getByRole("link", { name: `Use another ${kind}` }).click();
+      await launch.waitFor();
+      assert.equal(new URL(page.url()).search, "");
+    }
+
+    await loadRouter("/workspaces/create?space=unlisted.alex");
+    await launch.waitFor();
+    assert.equal(
+      await page.getByRole("combobox", { name: "Space" }).inputValue(),
+      "unlisted",
+    );
+    await page.getByRole("combobox", { name: "Space" }).click();
+    await page.getByRole("option", { name: "default", exact: true }).click();
+    await launch.waitFor();
+    assert.equal(
+      new URL(page.url()).searchParams.get("space"),
+      "default.alex",
+    );
+  });
+
   it("uses Plus Jakarta Sans and JetBrains Mono with no trace of Ubuntu", async () => {
     await terminals();
     const fonts = await page.evaluate(async () => {

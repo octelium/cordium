@@ -513,6 +513,19 @@ window.fetch = async (url, init) => {
       result = item;
       break;
     }
+    case "GetSpace":
+    case "GetTemplate": {
+      const { name } = input as { name: string };
+      if (name !== "unlisted.alex") {
+        return rpcError(5, "The resource does not exist");
+      }
+      result = {
+        metadata: { uid: "unlisted-space", name },
+        spec: {},
+        status: { type: WsPB.Space_Status_Type.USER },
+      };
+      break;
+    }
     case "ListTemplate":
       result = {
         items: [

@@ -1,22 +1,23 @@
+import Empty from "@/components/Empty";
 import LaunchWorkspace from "@/components/LaunchWorkspace";
 import Meta from "@/components/Meta";
 import PageHeader from "@/components/PageHeader";
+import { Panel } from "@/components/Panel";
 import QueryBoundary from "@/components/QueryBoundary";
+import { isNotFound } from "@/pages/Agent/utils";
 import { getClientWorkspace } from "@/utils/client";
 import { getResourceRef, getShortName } from "@/utils/pb";
-import { Select, Stack } from "@mantine/core";
+import { Button, Select, Stack } from "@mantine/core";
 import * as WsPB from "@octelium/apis/main/cordiumv1";
 import { GetOptions } from "@octelium/apis/main/metav1";
+import { IconZoomExclamation } from "@tabler/icons-react";
 import { useQuery } from "@tanstack/react-query";
-import * as React from "react";
-import { useSearchParams } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 
 const Page = () => {
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const templateName = searchParams.get("template");
-  const spaceParam = searchParams.get("space");
-
-  const [spaceName, setSpaceName] = React.useState<string | null>(spaceParam);
+  const spaceName = searchParams.get("space");
 
   const qrySpaces = useQuery({
     queryKey: ["workspace/listSpace", "all"],
@@ -37,6 +38,7 @@ const Page = () => {
       return response;
     },
     enabled: !!templateName,
+    retry: (count, err) => !isNotFound(err) && count < 1,
   });
 
   const spaces = qrySpaces.data?.items ?? [];
@@ -48,7 +50,36 @@ const Page = () => {
     spaces.at(0)?.metadata?.name ??
     null;
 
-  const space = spaces.find((x) => x.metadata!.name === resolvedSpaceName);
+  const listedSpace = spaces.find(
+    (x) => x.metadata!.name === resolvedSpaceName,
+  );
+  const doGetSpace =
+    qrySpaces.isSuccess &&
+    (!templateName || qryTemplate.isSuccess) &&
+    !!resolvedSpaceName &&
+    !listedSpace;
+
+  const qrySpace = useQuery({
+    queryKey: ["workspace/getSpace", resolvedSpaceName],
+    queryFn: () => {
+      const { response } = getClientWorkspace().getSpace(
+        GetOptions.create({ name: resolvedSpaceName! }),
+      );
+      return response;
+    },
+    enabled: doGetSpace,
+    retry: (count, err) => !isNotFound(err) && count < 1,
+  });
+
+  const space = listedSpace ?? (doGetSpace ? qrySpace.data : undefined);
+  const options = space && !listedSpace ? [space, ...spaces] : spaces;
+
+  const missing =
+    templateName && isNotFound(qryTemplate.error)
+      ? "Template"
+      : doGetSpace && isNotFound(qrySpace.error)
+        ? "Space"
+        : undefined;
 
   return (
     <>
@@ -61,37 +92,66 @@ const Page = () => {
         ]}
         description="Workspaces are always created from a Template, which supplies the image, repository and runtime defaults."
         actions={
-          !templateName && spaces.length > 1 ? (
+          !templateName && options.length > 1 ? (
             <Select
               w={240}
               label="Space"
               placeholder="Select a Space"
               searchable
               allowDeselect={false}
-              data={spaces.map((x) => ({
+              data={options.map((x) => ({
                 value: x.metadata!.name,
                 label: x.metadata!.displayName || getShortName(x),
               }))}
-              value={resolvedSpaceName}
-              onChange={setSpaceName}
+              value={space?.metadata?.name ?? null}
+              onChange={(v) =>
+                setSearchParams(v ? { space: v } : {}, { replace: true })
+              }
             />
           ) : undefined
         }
       />
 
-      <QueryBoundary query={qrySpaces}>
-        <Stack gap="lg">
-          {space && (
-            <LaunchWorkspace
-              key={space.metadata!.uid}
-              spaceRef={getResourceRef(space)}
-              templateRef={
-                qryTemplate.data ? getResourceRef(qryTemplate.data) : undefined
-              }
-            />
-          )}
-        </Stack>
-      </QueryBoundary>
+      {missing ? (
+        <Panel>
+          <Empty
+            title={`${missing} not found`}
+            description="It does not exist or you do not have access to it."
+            icon={<IconZoomExclamation size={22} />}
+            action={
+              <Button
+                component={Link}
+                to="/workspaces/create"
+                variant="default"
+              >
+                Use another {missing}
+              </Button>
+            }
+          />
+        </Panel>
+      ) : (
+        <QueryBoundary
+          query={[
+            qrySpaces,
+            ...(templateName ? [qryTemplate] : []),
+            ...(doGetSpace ? [qrySpace] : []),
+          ]}
+        >
+          <Stack gap="lg">
+            {space && (
+              <LaunchWorkspace
+                key={space.metadata!.uid}
+                spaceRef={getResourceRef(space)}
+                templateRef={
+                  qryTemplate.data
+                    ? getResourceRef(qryTemplate.data)
+                    : undefined
+                }
+              />
+            )}
+          </Stack>
+        </QueryBoundary>
+      )}
     </>
   );
 };
