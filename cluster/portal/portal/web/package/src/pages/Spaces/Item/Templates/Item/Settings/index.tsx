@@ -2,9 +2,11 @@ import ConfirmAction from "@/components/ConfirmAction";
 import Facts, { Fact } from "@/components/Facts";
 import Panel, { PanelBody, PanelFooter, PanelHeader } from "@/components/Panel";
 import SpecEditor from "@/components/SpecEditor";
+import StaleDraft from "@/components/StaleDraft";
 import { useContextSpace } from "@/pages/Spaces/utils";
 import { onError } from "@/utils";
 import { getClientWorkspace } from "@/utils/client";
+import { useDraft } from "@/utils/hooks/draft";
 import { getPathSpace, invalidateTemplate, invalidateTemplates } from "@/utils/octelium";
 import { getResourceRef, getShortName } from "@/utils/pb";
 import { Button, Stack } from "@mantine/core";
@@ -21,7 +23,7 @@ const SettingsForm = (props: { data: WsPB.Template; space: WsPB.Space }) => {
   const client = getClientWorkspace();
   const navigate = useNavigate();
 
-  const [req, setReq] = React.useState(() => WsPB.Template.clone(data));
+  const { req, setReq, reset, onSaved, isStale } = useDraft(data);
 
   const mutationUpdate = useMutation({
     mutationFn: async () => {
@@ -29,6 +31,7 @@ const SettingsForm = (props: { data: WsPB.Template; space: WsPB.Space }) => {
       return response;
     },
     onSuccess: (response) => {
+      onSaved(response);
       invalidateTemplate(response);
       notifications.show({ color: "green", message: "Template updated" });
     },
@@ -52,6 +55,8 @@ const SettingsForm = (props: { data: WsPB.Template; space: WsPB.Space }) => {
 
   return (
     <Stack gap="lg">
+      <StaleDraft isStale={isStale} onReset={reset} />
+
       <Panel>
         <PanelHeader
           title="Configuration"
@@ -66,10 +71,7 @@ const SettingsForm = (props: { data: WsPB.Template; space: WsPB.Space }) => {
           />
         </PanelBody>
         <PanelFooter>
-          <Button
-            variant="default"
-            onClick={() => setReq(WsPB.Template.clone(data))}
-          >
+          <Button variant="default" onClick={reset}>
             Reset
           </Button>
           <Button
@@ -123,7 +125,7 @@ const Page = () => {
 
   return (
     <SettingsForm
-      key={`${data.metadata!.uid}:${data.metadata?.updatedAt?.seconds ?? 0}`}
+      key={data.metadata!.uid}
       data={data}
       space={space}
     />

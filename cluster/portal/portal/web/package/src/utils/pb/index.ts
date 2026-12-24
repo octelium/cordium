@@ -47,6 +47,14 @@ export const resourceSpecToJSON = (arg: Resource): string => {
   return JSON.stringify(parsed["spec"] ?? {});
 };
 
+export const isSameContent = (a: Resource, b: Resource): boolean => {
+  return (
+    a.metadata?.displayName === b.metadata?.displayName &&
+    a.metadata?.description === b.metadata?.description &&
+    resourceSpecToJSON(a) === resourceSpecToJSON(b)
+  );
+};
+
 export const resourceToYAML = (arg: Resource): string => {
   return dump(JSON.parse(resourceToJSON(arg)));
 };

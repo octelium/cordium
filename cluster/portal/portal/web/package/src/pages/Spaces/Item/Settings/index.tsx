@@ -5,9 +5,11 @@ import OptionalBlock from "@/components/OptionalBlock";
 import Panel, { PanelBody, PanelFooter, PanelHeader } from "@/components/Panel";
 import RepeatBlock, { RepeatItem } from "@/components/RepeatBlock";
 import SecretSelect from "@/components/SecretSelect";
+import StaleDraft from "@/components/StaleDraft";
 import { onError } from "@/utils";
 import { getClientWorkspace } from "@/utils/client";
 import { useAppSelector } from "@/utils/hooks";
+import { useDraft } from "@/utils/hooks/draft";
 import { invalidateSpace, invalidateSpaces } from "@/utils/octelium";
 import { getResourceRef, getShortName, isOrgSpace } from "@/utils/pb";
 import {
@@ -112,7 +114,7 @@ const SettingsForm = (props: { data: WsPB.Space }) => {
     (s) => s.settings.status?.user?.metadata?.uid,
   );
 
-  const [req, setReq] = React.useState(() => WsPB.Space.clone(data));
+  const { req, setReq, reset, onSaved, isStale } = useDraft(data);
 
   const patch = (fn: (draft: WsPB.Space) => void) => {
     const next = WsPB.Space.clone(req);
@@ -126,6 +128,7 @@ const SettingsForm = (props: { data: WsPB.Space }) => {
       return response;
     },
     onSuccess: (response) => {
+      onSaved(response);
       invalidateSpace(response);
       notifications.show({ color: "green", message: "Space updated" });
     },
@@ -167,6 +170,8 @@ const SettingsForm = (props: { data: WsPB.Space }) => {
 
   return (
     <Stack gap="lg" className="max-w-4xl">
+      <StaleDraft isStale={isStale} onReset={reset} />
+
       <Panel>
         <PanelHeader
           title="Shared runtime"
@@ -544,10 +549,7 @@ const SettingsForm = (props: { data: WsPB.Space }) => {
           </Stack>
         </PanelBody>
         <PanelFooter>
-          <Button
-            variant="default"
-            onClick={() => setReq(WsPB.Space.clone(data))}
-          >
+          <Button variant="default" onClick={reset}>
             Reset
           </Button>
           <Button
@@ -628,7 +630,7 @@ const Page = () => {
 
   return (
     <SettingsForm
-      key={`${data.metadata!.uid}:${data.metadata?.updatedAt?.seconds ?? 0}`}
+      key={data.metadata!.uid}
       data={data}
     />
   );

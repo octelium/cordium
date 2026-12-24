@@ -45,6 +45,7 @@ declare global {
       logAborts: number;
       refreshTerminals: () => Promise<void>;
       refreshAgent: () => Promise<unknown>;
+      updateWorkspace: (fn: (workspace: WsPB.Workspace) => void) => void;
       states: typeof WsPB.Workspace_Status_State;
       agent: {
         uid: string;
@@ -96,6 +97,10 @@ window.portalFixture = {
   refreshTerminals: () =>
     queryClient.invalidateQueries({ queryKey: ["workspace/ws/listTerminal"] }),
   refreshAgent: () => queryClient.invalidateQueries({ queryKey: ["agent"] }),
+  updateWorkspace: (fn) => {
+    fn(workspace);
+    queryClient.invalidateQueries({ queryKey: ["workspace/getWorkspace"] });
+  },
   states: WsPB.Workspace_Status_State,
   agent: {
     uid: "workspace-agent",
@@ -506,6 +511,13 @@ window.fetch = async (url, init) => {
         item.metadata!.displayName = "Other workspace";
       }
       result = item;
+      break;
+    }
+    case "UpdateWorkspace": {
+      const { metadata, spec } = WsPB.Workspace.clone(input as WsPB.Workspace);
+      workspace.metadata = metadata;
+      workspace.spec = spec;
+      result = workspace;
       break;
     }
     case "ListService": {

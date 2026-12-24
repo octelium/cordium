@@ -921,6 +921,57 @@ describe("Portal navigation, Services and terminals", () => {
     });
   }
 
+  it("keeps unsaved settings when the Workspace is updated", async () => {
+    await loadRouter("/workspaces/demo/settings");
+    const name = page.getByRole("textbox", { name: "Display name" });
+    const notice = page.getByText("This configuration was changed elsewhere");
+    const update = (displayName) =>
+      page.evaluate((displayName) => {
+        const count = () =>
+          window.portalFixture.calls.filter(
+            ({ method }) => method === "GetWorkspace",
+          ).length;
+        const calls = count();
+        window.portalFixture.updateWorkspace((workspace) => {
+          const seconds = workspace.metadata.updatedAt?.seconds ?? 0;
+          workspace.metadata.updatedAt = {
+            seconds: Number(seconds) + 1,
+            nanos: 0,
+          };
+          if (displayName) workspace.metadata.displayName = displayName;
+        });
+        return new Promise((resolve) => {
+          const check = () =>
+            count() > calls ? setTimeout(resolve, 200) : setTimeout(check, 20);
+          check();
+        });
+      }, displayName);
+
+    await name.fill("My draft");
+    await update();
+    assert.equal(await name.inputValue(), "My draft");
+    assert.equal(await notice.count(), 0);
+
+    await update("Renamed elsewhere");
+    await notice.waitFor();
+    assert.equal(await name.inputValue(), "My draft");
+    await screenshot("stale-draft");
+
+    await page.getByRole("button", { name: "Load the new version" }).click();
+    assert.equal(await name.inputValue(), "Renamed elsewhere");
+    assert.equal(await notice.count(), 0);
+
+    await update("Renamed again");
+    assert.equal(await name.inputValue(), "Renamed again");
+
+    await name.fill("My second draft");
+    await page.getByRole("button", { name: "Save changes" }).click();
+    await page.getByText("Workspace updated").waitFor();
+    await update();
+    assert.equal(await name.inputValue(), "My second draft");
+    assert.equal(await notice.count(), 0);
+  });
+
   it("uses Plus Jakarta Sans and JetBrains Mono with no trace of Ubuntu", async () => {
     await terminals();
     const fonts = await page.evaluate(async () => {

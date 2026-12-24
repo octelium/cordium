@@ -3,9 +3,11 @@ import MetadataEdit from "@/components/MetadataEdit";
 import PageHeader from "@/components/PageHeader";
 import Panel, { PanelBody, PanelFooter, PanelHeader } from "@/components/Panel";
 import SecretSelect from "@/components/SecretSelect";
+import StaleDraft from "@/components/StaleDraft";
 import { useContextSpace } from "@/pages/Spaces/utils";
 import { onError } from "@/utils";
 import { getClientWorkspace } from "@/utils/client";
+import { useDraft } from "@/utils/hooks/draft";
 import {
   getPathSpace,
   invalidateGitProviders,
@@ -81,20 +83,18 @@ export const GitProviderForm = (props: { item?: WsPB.GitProvider }) => {
   const space = ctx.space.data;
   const isEdit = !!props.item;
 
-  const [kind, setKind] = React.useState<ProviderKind>(
-    (props.item?.spec?.type.oneofKind as ProviderKind | undefined) ?? "github",
+  const [newItem] = React.useState(() =>
+    WsPB.GitProvider.create({
+      apiVersion: "cordium/v1",
+      kind: "GitProvider",
+      metadata: {},
+      spec: makeSpec("github"),
+      status: {},
+    }),
   );
-  const [req, setReq] = React.useState(() =>
-    props.item
-      ? cloneResource(props.item)
-      : WsPB.GitProvider.create({
-          apiVersion: "cordium/v1",
-          kind: "GitProvider",
-          metadata: {},
-          spec: makeSpec("github"),
-          status: {},
-        }),
-  );
+  const { req, setReq, reset, isStale } = useDraft(props.item ?? newItem);
+  const kind =
+    (req.spec?.type.oneofKind as ProviderKind | undefined) ?? "github";
 
   const patch = (fn: (draft: WsPB.GitProvider) => void) => {
     const next = cloneResource(req);
@@ -166,6 +166,8 @@ export const GitProviderForm = (props: { item?: WsPB.GitProvider }) => {
 
       <div className="max-w-3xl">
         <Stack gap="lg">
+          <StaleDraft isStale={isStale} onReset={reset} />
+
           <Panel>
             <PanelHeader
               icon={<IconGitBranch size={16} />}
@@ -202,7 +204,6 @@ export const GitProviderForm = (props: { item?: WsPB.GitProvider }) => {
                     value={kind}
                     onChange={(v) => {
                       const next = v as ProviderKind;
-                      setKind(next);
                       patch((d) => {
                         d.spec = makeSpec(next);
                       });

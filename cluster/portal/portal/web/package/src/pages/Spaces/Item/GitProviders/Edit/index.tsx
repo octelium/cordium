@@ -26,10 +26,7 @@ const EditGitProvider = () => {
   return (
     <QueryBoundary query={qry}>
       {qry.data && (
-        <GitProviderForm
-          key={`${qry.data.metadata!.uid}:${qry.data.metadata?.updatedAt?.seconds ?? 0}`}
-          item={qry.data}
-        />
+        <GitProviderForm key={qry.data.metadata!.uid} item={qry.data} />
       )}
     </QueryBoundary>
   );

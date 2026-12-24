@@ -3,8 +3,10 @@ import Facts, { Fact } from "@/components/Facts";
 import MetadataEdit from "@/components/MetadataEdit";
 import Panel, { PanelBody, PanelFooter, PanelHeader } from "@/components/Panel";
 import SpecEditor from "@/components/SpecEditor";
+import StaleDraft from "@/components/StaleDraft";
 import { onError } from "@/utils";
 import { getClientWorkspace } from "@/utils/client";
+import { useDraft } from "@/utils/hooks/draft";
 import {
   invalidateResource,
   invalidateWorkspaces,
@@ -29,7 +31,7 @@ const SettingsForm = (props: { data: WsPB.Workspace }) => {
   const client = getClientWorkspace();
   const navigate = useNavigate();
 
-  const [req, setReq] = React.useState(() => WsPB.Workspace.clone(data));
+  const { req, setReq, reset, onSaved, isStale } = useDraft(data);
 
   const mutationUpdate = useMutation({
     mutationFn: async () => {
@@ -37,6 +39,7 @@ const SettingsForm = (props: { data: WsPB.Workspace }) => {
       return response;
     },
     onSuccess: (response) => {
+      onSaved(response);
       invalidateResource(response);
       invalidateWorkspaces();
       notifications.show({ color: "green", message: "Workspace updated" });
@@ -73,6 +76,8 @@ const SettingsForm = (props: { data: WsPB.Workspace }) => {
         </Alert>
       )}
 
+      <StaleDraft isStale={isStale} onReset={reset} />
+
       <Panel>
         <PanelHeader
           title="Identity"
@@ -107,10 +112,7 @@ const SettingsForm = (props: { data: WsPB.Workspace }) => {
           />
         </PanelBody>
         <PanelFooter>
-          <Button
-            variant="default"
-            onClick={() => setReq(WsPB.Workspace.clone(data))}
-          >
+          <Button variant="default" onClick={reset}>
             Reset
           </Button>
           <Button
@@ -165,7 +167,7 @@ const Page = () => {
 
   return (
     <SettingsForm
-      key={`${data.metadata!.uid}:${data.metadata?.updatedAt?.seconds ?? 0}`}
+      key={data.metadata!.uid}
       data={data}
     />
   );
