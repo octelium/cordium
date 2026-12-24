@@ -30,6 +30,7 @@ import (
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
+	"github.com/octelium/octelium/pkg/grpcerr"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/stretchr/testify/assert"
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
@@ -295,5 +296,99 @@ func TestReconcileBuild(t *testing.T) {
 		assert.Nil(t, err, "%+v", err)
 		assert.False(t, c.hasVolumeSnapshot(ctx, t, name))
 		assert.Nil(t, c.checkBuildFailed(ctx, t, tmpl))
+	})
+}
+
+func TestDeleteBuildWorkspace(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tst, err := otests.Initialize(nil)
+	assert.Nil(t, err, "%+v", err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+
+	c := newSnapshotTest(ctx, t, tst.C)
+
+	isDeleted := func(t *testing.T, ws *cordiumv1.Workspace) bool {
+		_, wsErr := c.fakeC.OcteliumC.CordiumC().GetWorkspace(ctx, &rmetav1.GetOptions{Uid: ws.Metadata.Uid})
+		_, pvcErr := c.ctl.k8sC.CoreV1().PersistentVolumeClaims(ns).
+			Get(ctx, c.ctl.getPVCName(ws), k8smetav1.GetOptions{})
+		assert.Equal(t, wsErr == nil, pvcErr == nil)
+		if wsErr == nil {
+			return false
+		}
+		assert.True(t, grpcerr.IsNotFound(wsErr), "%+v", wsErr)
+		assert.True(t, k8serr.IsNotFound(pvcErr), "%+v", pvcErr)
+		return true
+	}
+
+	reconcile := func(t *testing.T) {
+		err := c.ctl.ReconcileBuilds(ctx)
+		assert.Nil(t, err, "%+v", err)
+	}
+
+	t.Run("a ready build", func(t *testing.T) {
+		tmpl, ws := c.createBuild(ctx, t)
+		name := getBuildSnapshotName(tmpl, getBuildID(ws))
+
+		reconcile(t)
+		assert.False(t, isDeleted(t, ws))
+
+		cur := c.getTemplate(ctx, t, tmpl)
+		cur.Status.BuildInfo.Builds[0].State = cordiumv1.Template_Status_BuildInfo_Build_STATE_READY
+		_, err := c.fakeC.OcteliumC.CordiumC().UpdateTemplate(ctx, cur)
+		assert.Nil(t, err)
+
+		reconcile(t)
+		assert.False(t, isDeleted(t, ws))
+
+		c.setVolumeSnapshotReady(ctx, t, name, 0)
+		reconcile(t)
+		assert.True(t, isDeleted(t, ws))
+		assert.True(t, c.hasVolumeSnapshot(ctx, t, name))
+	})
+
+	t.Run("a failed build", func(t *testing.T) {
+		tmpl, ws := c.createBuild(ctx, t)
+		ws.Status.SuccessfulRuns = 0
+		ws, err := c.fakeC.OcteliumC.CordiumC().UpdateWorkspace(ctx, ws)
+		assert.Nil(t, err)
+
+		reconcile(t)
+		reconcile(t)
+		c.checkBuildFailed(ctx, t, tmpl)
+		assert.True(t, isDeleted(t, ws))
+	})
+
+	t.Run("a build of a deleted Template", func(t *testing.T) {
+		tmpl, ws := c.createBuild(ctx, t)
+		_, err := c.fakeC.OcteliumC.CordiumC().DeleteTemplate(ctx, &rmetav1.DeleteOptions{Uid: tmpl.Metadata.Uid})
+		assert.Nil(t, err)
+
+		reconcile(t)
+		assert.True(t, isDeleted(t, ws))
+	})
+
+	t.Run("a build that is still running", func(t *testing.T) {
+		_, ws := c.createBuild(ctx, t)
+		ws.Status.State = cordiumv1.Workspace_Status_PREPARING
+		ws, err := c.fakeC.OcteliumC.CordiumC().UpdateWorkspace(ctx, ws)
+		assert.Nil(t, err)
+
+		reconcile(t)
+		assert.False(t, isDeleted(t, ws))
+	})
+
+	t.Run("a Workspace that is not a build", func(t *testing.T) {
+		ws := c.createWorkspace(ctx, t)
+		c.createPVC(ctx, t, ws)
+		ws.Status.LastRegionRef = c.regionRef
+		ws, err := c.fakeC.OcteliumC.CordiumC().UpdateWorkspace(ctx, ws)
+		assert.Nil(t, err)
+
+		reconcile(t)
+		assert.False(t, isDeleted(t, ws))
 	})
 }

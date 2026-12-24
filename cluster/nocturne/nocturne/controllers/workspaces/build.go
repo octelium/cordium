@@ -90,7 +90,7 @@ func (c *Controller) reconcileBuild(ctx context.Context, ws *cordiumv1.Workspace
 
 	buildID := getBuildID(ws)
 	if buildID == "" || ws.Status.TemplateRef == nil {
-		return nil
+		return c.deleteBuildWorkspace(ctx, ws)
 	}
 
 	tmpl, err := c.octeliumC.CordiumC().GetTemplate(ctx, &rmetav1.GetOptions{
@@ -98,7 +98,7 @@ func (c *Controller) reconcileBuild(ctx context.Context, ws *cordiumv1.Workspace
 	})
 	if err != nil {
 		if grpcerr.IsNotFound(err) {
-			return nil
+			return c.deleteBuildWorkspace(ctx, ws)
 		}
 		return err
 	}
@@ -107,15 +107,27 @@ func (c *Controller) reconcileBuild(ctx context.Context, ws *cordiumv1.Workspace
 
 	bld := getTemplateBuild(tmpl, buildID)
 	switch {
-	case bld == nil || bld.State == cordiumv1.Template_Status_BuildInfo_Build_STATE_READY:
-		return nil
+	case bld == nil:
+		return c.deleteBuildWorkspace(ctx, ws)
+	case bld.State == cordiumv1.Template_Status_BuildInfo_Build_STATE_READY:
+		k8sSnapshot, err := c.snapshotC.SnapshotV1().VolumeSnapshots(ns).
+			Get(ctx, k8sSnapshotName, k8smetav1.GetOptions{})
+		if err != nil && !k8serr.IsNotFound(err) {
+			return err
+		}
+
+		if err == nil && !isVolumeSnapshotReady(k8sSnapshot) && !isBuildSnapshotTimedOut(ws) {
+			return nil
+		}
+
+		return c.deleteBuildWorkspace(ctx, ws)
 	case bld.State == cordiumv1.Template_Status_BuildInfo_Build_STATE_FAILED:
 		if err := c.snapshotC.SnapshotV1().VolumeSnapshots(ns).
 			Delete(ctx, k8sSnapshotName, k8smetav1.DeleteOptions{}); err != nil && !k8serr.IsNotFound(err) {
 			return err
 		}
 
-		return nil
+		return c.deleteBuildWorkspace(ctx, ws)
 	case bld.IsCanceled || ws.Status.Failure != nil:
 		return c.setBuildFailed(ctx, ws, ws.Status.Failure)
 	case ws.Status.SuccessfulRuns < 1:
@@ -256,6 +268,22 @@ func (c *Controller) updateRunningBuild(ctx context.Context, ws *cordiumv1.Works
 	}
 
 	return errors.Errorf("Could not update the Template after too many attempts")
+}
+
+func (c *Controller) deleteBuildWorkspace(ctx context.Context, ws *cordiumv1.Workspace) error {
+	zap.L().Debug("Deleting the build Workspace", zap.String("wsName", ws.Metadata.Name))
+
+	if err := DeletePVC(ctx, ws, c.k8sC); err != nil {
+		return err
+	}
+
+	if _, err := c.octeliumC.CordiumC().DeleteWorkspace(ctx, &rmetav1.DeleteOptions{
+		Uid: ws.Metadata.Uid,
+	}); err != nil && !grpcerr.IsNotFound(err) {
+		return err
+	}
+
+	return nil
 }
 
 func isBuildSnapshotTimedOut(ws *cordiumv1.Workspace) bool {
