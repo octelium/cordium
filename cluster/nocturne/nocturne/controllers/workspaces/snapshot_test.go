@@ -18,10 +18,12 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
 	v1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
+	snapshotclientfake "github.com/kubernetes-csi/external-snapshotter/client/v8/clientset/versioned/fake"
 	otests "github.com/octelium/cordium/cluster/common/tests"
 	"github.com/octelium/cordium/cluster/common/wsutils"
 	"github.com/octelium/octelium/apis/cluster/ccordiumv1"
@@ -41,6 +43,8 @@ import (
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	k8smetav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 type snapshotTest struct {
@@ -376,6 +380,78 @@ func TestReconcileWorkspaceSnapshot(t *testing.T) {
 		cur = c.getSnapshot(ctx, t, snapshot)
 		assert.Equal(t, cordiumv1.WorkspaceSnapshot_Status_STATE_FAILED, cur.Status.State)
 		assert.NotNil(t, cur.Status.Failure.GetStorage())
+	})
+
+	t.Run("a snapshot that cannot be created in time fails", func(t *testing.T) {
+		ws := c.createWorkspace(ctx, t)
+		c.createPVC(ctx, t, ws)
+
+		snapshotC := snapshotclientfake.NewSimpleClientset()
+		snapshotC.PrependReactor("create", "volumesnapshots",
+			func(action k8stesting.Action) (bool, runtime.Object, error) {
+				return true, nil, k8serr.NewInternalError(fmt.Errorf("driver error"))
+			})
+		origSnapshotC := c.ctl.snapshotC
+		c.ctl.snapshotC = snapshotC
+		defer func() {
+			c.ctl.snapshotC = origSnapshotC
+		}()
+
+		snapshot := c.createSnapshot(ctx, t, ws, c.regionRef)
+
+		err := c.ctl.reconcileWorkspaceSnapshot(ctx, snapshot)
+		assert.NotNil(t, err)
+		cur := c.getSnapshot(ctx, t, snapshot)
+		assert.Equal(t, cordiumv1.WorkspaceSnapshot_Status_STATE_CREATING, cur.Status.State)
+
+		cur.Metadata.CreatedAt = pbutils.Timestamp(time.Now().Add(-1 * (snapshotCreationTimeout + time.Hour)))
+		err = c.ctl.reconcileWorkspaceSnapshot(ctx, cur)
+		assert.Nil(t, err, "%+v", err)
+
+		cur = c.getSnapshot(ctx, t, snapshot)
+		assert.Equal(t, cordiumv1.WorkspaceSnapshot_Status_STATE_FAILED, cur.Status.State)
+		assert.NotNil(t, cur.Status.Failure.GetStorage())
+		assert.Contains(t, cur.Status.Failure.GetMessage(), "driver error")
+	})
+
+	t.Run("a storage error is reported while the snapshot is being taken", func(t *testing.T) {
+		ws := c.createWorkspace(ctx, t)
+		c.createPVC(ctx, t, ws)
+
+		snapshot := c.createSnapshot(ctx, t, ws, c.regionRef)
+
+		err := c.ctl.reconcileWorkspaceSnapshot(ctx, snapshot)
+		assert.Nil(t, err, "%+v", err)
+		assert.Nil(t, c.getSnapshot(ctx, t, snapshot).Status.Failure)
+
+		k8sName := getWorkspaceSnapshotK8sName(snapshot)
+		k8sSnapshot, err := c.ctl.snapshotC.SnapshotV1().VolumeSnapshots(ns).
+			Get(ctx, k8sName, k8smetav1.GetOptions{})
+		assert.Nil(t, err, "%+v", err)
+		k8sSnapshot.Status = &v1.VolumeSnapshotStatus{
+			Error: &v1.VolumeSnapshotError{
+				Message: utils_types.StrToPtr("driver error"),
+			},
+		}
+		_, err = c.ctl.snapshotC.SnapshotV1().VolumeSnapshots(ns).
+			Update(ctx, k8sSnapshot, k8smetav1.UpdateOptions{})
+		assert.Nil(t, err, "%+v", err)
+
+		err = c.ctl.reconcileWorkspaceSnapshot(ctx, c.getSnapshot(ctx, t, snapshot))
+		assert.Nil(t, err, "%+v", err)
+
+		cur := c.getSnapshot(ctx, t, snapshot)
+		assert.Equal(t, cordiumv1.WorkspaceSnapshot_Status_STATE_CREATING, cur.Status.State)
+		assert.NotNil(t, cur.Status.Failure.GetStorage())
+		assert.Equal(t, "driver error", cur.Status.Failure.GetMessage())
+
+		c.setVolumeSnapshotReady(ctx, t, k8sName, 1000)
+		err = c.ctl.reconcileWorkspaceSnapshot(ctx, cur)
+		assert.Nil(t, err, "%+v", err)
+
+		cur = c.getSnapshot(ctx, t, snapshot)
+		assert.Equal(t, cordiumv1.WorkspaceSnapshot_Status_STATE_READY, cur.Status.State)
+		assert.Nil(t, cur.Status.Failure)
 	})
 
 	t.Run("reconciling all the snapshots", func(t *testing.T) {

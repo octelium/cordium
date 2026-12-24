@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	v1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
@@ -27,6 +28,7 @@ import (
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/octelium/octelium/pkg/grpcerr"
 	"go.uber.org/zap"
+	"google.golang.org/grpc/status"
 	k8scorev1 "k8s.io/api/core/v1"
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
 	k8smetav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -130,7 +132,13 @@ func (c *Controller) reconcileWorkspaceSnapshot(ctx context.Context, snapshot *c
 
 		k8sSnapshot, err = c.doCreateWorkspaceSnapshot(ctx, snapshot)
 		if err != nil {
-			return err
+			if !c.isWorkspaceSnapshotTimedOut(snapshot) {
+				return err
+			}
+
+			return c.setWorkspaceSnapshotFailure(ctx, snapshot,
+				getWorkspaceSnapshotStorageFailure(fmt.Sprintf(
+					"Could not create the volume snapshot: %s", status.Convert(err).Message())))
 		}
 
 		if k8sSnapshot == nil {
@@ -264,16 +272,18 @@ func (c *Controller) setWorkspaceSnapshotStatus(ctx context.Context,
 		zap.L().Debug("The WorkspaceSnapshot is now ready", zap.String("name", snapshot.Metadata.Name))
 		snapshot.Status.State = cordiumv1.WorkspaceSnapshot_Status_STATE_READY
 		snapshot.Status.ReadyAt = pbutils.Now()
+		snapshot.Status.Failure = nil
 	case c.isWorkspaceSnapshotTimedOut(snapshot):
 		errMsg := getVolumeSnapshotErrMsg(k8sSnapshot)
 		zap.L().Warn("The WorkspaceSnapshot could not be taken in time",
 			zap.String("name", snapshot.Metadata.Name), zap.String("err", errMsg))
 		snapshot.Status.State = cordiumv1.WorkspaceSnapshot_Status_STATE_FAILED
-		snapshot.Status.Failure = &cordiumv1.WorkspaceSnapshot_Status_Failure{
-			Message: errMsg,
-			Type: &cordiumv1.WorkspaceSnapshot_Status_Failure_Storage_{
-				Storage: &cordiumv1.WorkspaceSnapshot_Status_Failure_Storage{},
-			},
+		snapshot.Status.Failure = getWorkspaceSnapshotStorageFailure(errMsg)
+	default:
+		if errMsg := getVolumeSnapshotErrMsg(k8sSnapshot); errMsg != "" {
+			snapshot.Status.Failure = getWorkspaceSnapshotStorageFailure(errMsg)
+		} else {
+			snapshot.Status.Failure = nil
 		}
 	}
 
@@ -289,6 +299,15 @@ func (c *Controller) setWorkspaceSnapshotStatus(ctx context.Context,
 	}
 
 	return nil
+}
+
+func getWorkspaceSnapshotStorageFailure(message string) *cordiumv1.WorkspaceSnapshot_Status_Failure {
+	return &cordiumv1.WorkspaceSnapshot_Status_Failure{
+		Message: message,
+		Type: &cordiumv1.WorkspaceSnapshot_Status_Failure_Storage_{
+			Storage: &cordiumv1.WorkspaceSnapshot_Status_Failure_Storage{},
+		},
+	}
 }
 
 func (c *Controller) getSourcePVCSizeBytes(ctx context.Context,
