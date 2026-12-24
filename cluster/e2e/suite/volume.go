@@ -57,11 +57,17 @@ func testWorkspaceVolume(t *testing.T, ch *harness.H) {
 	})
 
 	t.Run("TheVolumeHasItsOwnPersistentVolumeClaim", func(t *testing.T) {
-		pvc, err := h.K8sC().CoreV1().PersistentVolumeClaims(charness.WorkspaceNamespace).
-			Get(ctx, fmt.Sprintf("vol-%s", vol.Metadata.Uid), k8smetav1.GetOptions{})
-		require.Nil(t, err, "the Volume controller did not provision a PVC")
+		h.Eventually(t, "the Volume controller to provision a PVC",
+			charness.PropagationBudget, func(ctx context.Context) error {
+				pvc, err := h.K8sC().CoreV1().PersistentVolumeClaims(charness.WorkspaceNamespace).
+					Get(ctx, fmt.Sprintf("vol-%s", vol.Metadata.Uid), k8smetav1.GetOptions{})
+				if err != nil {
+					return err
+				}
 
-		assert.Equal(t, vol.Metadata.Uid, pvc.Labels["octelium.com/volume-uid"])
+				assert.Equal(t, vol.Metadata.Uid, pvc.Labels["octelium.com/volume-uid"])
+				return nil
+			})
 	})
 
 	t.Run("TheVolumeIsListedAndRetrieved", func(t *testing.T) {

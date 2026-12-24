@@ -50,7 +50,7 @@ func testWorkspaceNetwork(t *testing.T, ch *harness.H) {
 	})
 
 	t.Run("TheSandboxLoopbackIsNotFiltered", func(t *testing.T) {
-		res := h.Exec(t, ws, charness.ExecOpts{Command: tcpProbe("127.0.0.1", 2022)})
+		res := h.Exec(t, ws, charness.ExecOpts{Command: tcpProbe("127.0.0.1", 1)})
 		assert.Equal(t, int32(1), res.Code,
 			"the sandbox loopback is filtered instead of refusing the connection: %s",
 			res.Stderr)

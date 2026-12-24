@@ -157,11 +157,11 @@ func testCordiumCLIWorkspace(t *testing.T, ch *harness.H) {
 
 		h.WaitWorkspaceSessionConnected(t, ws)
 
+		h.Connect(t, harness.ConnectOpts{Root: true})
+
 		out := h.MustOutput(t, fmt.Sprintf("cordium ssh %s --print-config", name))
 		assert.Contains(t, string(out), fmt.Sprintf("Host cordium-%s", name))
 		assert.Contains(t, string(out), fmt.Sprintf("User %s", name))
-
-		h.Connect(t, harness.ConnectOpts{Root: true})
 
 		out = h.MustOutput(t, fmt.Sprintf("cordium ssh %s -- echo ssh-ok", name))
 		assert.Contains(t, string(out), "ssh-ok")
