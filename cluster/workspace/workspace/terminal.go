@@ -858,9 +858,8 @@ func (s *Server) Exec(srv cordiumv1.WorkspaceService_ExecServer) error {
 	task.eventPublisher = nil
 	task.hasStdin = req.HasStdin
 	task.isExec = true
-
-	listenCh, unsub := task.listenBroker.Subscribe()
-	defer unsub()
+	task.execOutput = newExecOutput(srv.Send)
+	defer task.execOutput.stopSend()
 
 	defer func() {
 		if err := task.close(); err != nil {
@@ -870,31 +869,14 @@ func (s *Server) Exec(srv cordiumv1.WorkspaceService_ExecServer) error {
 	}()
 
 	if err := task.run(ctx); err != nil {
-		return err
-	}
-
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case resp, ok := <-listenCh:
-				if !ok {
-					continue
-				}
-				if err := srv.Send(resp); err != nil {
-					zap.L().Debug("Could not send stdout", zap.Error(err))
-					continue
-				}
-
-				switch resp.Type.(type) {
-				case *cordiumv1.ExecResponse_Exit_:
-					return
-				}
-
-			}
+		if err := srv.Send(getExecStderrResponse(
+			fmt.Appendf(nil, "Could not run the command: %s\n", err.Error()))); err != nil {
+			return err
 		}
-	}()
+		task.execOutput.sendExit(execStartFailureExitCode)
+
+		return nil
+	}
 
 	go func() {
 		for {
@@ -926,7 +908,10 @@ func (s *Server) Exec(srv cordiumv1.WorkspaceService_ExecServer) error {
 		}
 	}()
 
-	<-ctx.Done()
+	select {
+	case <-ctx.Done():
+	case <-task.execOutput.exitCh:
+	}
 
 	return nil
 }

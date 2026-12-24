@@ -183,18 +183,6 @@ exit 3`,
 	})
 	assert.Nil(t, err)
 
-	listenCh, unsub := tsk.listenBroker.Subscribe()
-	defer unsub()
-
-	var execResps []*cordiumv1.ExecResponse
-	listenDoneCh := make(chan struct{})
-	go func() {
-		defer close(listenDoneCh)
-		for resp := range listenCh {
-			execResps = append(execResps, resp)
-		}
-	}()
-
 	runErrCh := make(chan error, 1)
 	go func() {
 		runErrCh <- tsk.run(context.Background())
@@ -241,32 +229,6 @@ exit 3`,
 	case <-time.After(10 * time.Second):
 		t.Fatal("The task run did not return")
 	}
-
-	select {
-	case <-listenDoneCh:
-	case <-time.After(10 * time.Second):
-		t.Fatal("The task broker was not closed")
-	}
-
-	assert.True(t, len(execResps) > 0)
-	stdout, stderr = nil, nil
-	for i, resp := range execResps {
-		switch resp.Type.(type) {
-		case *cordiumv1.ExecResponse_Stdout_:
-			stdout = append(stdout, resp.GetStdout().Data...)
-		case *cordiumv1.ExecResponse_Stderr_:
-			stderr = append(stderr, resp.GetStderr().Data...)
-		case *cordiumv1.ExecResponse_Exit_:
-			assert.Equal(t, len(execResps)-1, i)
-			assert.Equal(t, int32(3), resp.GetExit().Code)
-		}
-	}
-
-	assert.NotNil(t, execResps[len(execResps)-1].GetExit())
-	assert.Equal(t, len(expectedStdout), len(stdout))
-	assert.True(t, string(stdout) == expectedStdout)
-	assert.Equal(t, len(expectedStderr), len(stderr))
-	assert.True(t, string(stderr) == expectedStderr)
 }
 
 func TestTaskOrphanedOutput(t *testing.T) {
@@ -282,9 +244,6 @@ func TestTaskOrphanedOutput(t *testing.T) {
 		OnFailure: cordiumv1.Workspace_Spec_Runtime_Task_ON_FAILURE_ABORT,
 	})
 	assert.Nil(t, err)
-
-	listenCh, unsub := tsk.listenBroker.Subscribe()
-	defer unsub()
 
 	startedAt := time.Now()
 	err = tsk.run(context.Background())
@@ -303,14 +262,6 @@ func TestTaskOrphanedOutput(t *testing.T) {
 	if pid > 0 {
 		_ = syscall.Kill(pid, syscall.SIGKILL)
 	}
-
-	var lastResp *cordiumv1.ExecResponse
-	for resp := range listenCh {
-		lastResp = resp
-	}
-
-	assert.NotNil(t, lastResp.GetExit())
-	assert.Equal(t, int32(0), lastResp.GetExit().Code)
 }
 
 func TestTaskCloseKillsChildren(t *testing.T) {

@@ -27,7 +27,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/octelium/cordium/cluster/common/broker"
 	"github.com/octelium/octelium/apis/cluster/ccordiumv1"
 	"github.com/octelium/octelium/apis/main/cordiumv1"
 	"github.com/octelium/octelium/cluster/common/apivalidation"
@@ -316,7 +315,7 @@ type task struct {
 	hasExited bool
 	hasStdin  bool
 
-	listenBroker *broker.Broker[*cordiumv1.ExecResponse]
+	execOutput *execOutput
 
 	stdinPipe io.WriteCloser
 
@@ -347,7 +346,6 @@ func (t *taskManager) newTask(in *cordiumv1.Workspace_Spec_Runtime_Task) (*task,
 		eventPublisher: t.eventPublisher,
 		onFailure:      in.OnFailure,
 		parentEnv:      slices.Clone(t.srv.env),
-		listenBroker:   broker.NewBroker(ctx, broker.BrokerConfig[*cordiumv1.ExecResponse]{}),
 		taskManager:    t,
 	}
 
@@ -397,19 +395,26 @@ func (t *task) run(parentCtx context.Context) error {
 	}()
 
 	t.cmd = exec.CommandContext(cmdCtx, t.shellPath, "-c", t.command)
-	t.cmd.Stdout = &taskOutputWriter{
-		task: t,
-		mode: cordiumv1.ListenLogResponse_MODE_STDOUT,
-	}
-	t.cmd.Stderr = &taskOutputWriter{
-		task: t,
-		mode: cordiumv1.ListenLogResponse_MODE_STDERR,
-	}
 	t.cmd.WaitDelay = 5 * time.Second
 
 	t.stdinPipe, err = t.cmd.StdinPipe()
 	if err != nil {
 		return err
+	}
+
+	if t.isExec {
+		if err := t.execOutput.setCmd(t.cmd); err != nil {
+			return err
+		}
+	} else {
+		t.cmd.Stdout = &taskOutputWriter{
+			task: t,
+			mode: cordiumv1.ListenLogResponse_MODE_STDOUT,
+		}
+		t.cmd.Stderr = &taskOutputWriter{
+			task: t,
+			mode: cordiumv1.ListenLogResponse_MODE_STDERR,
+		}
 	}
 
 	if t.workingDir != "" {
@@ -426,12 +431,21 @@ func (t *task) run(parentCtx context.Context) error {
 		zap.L().Warn("Could not start task cmd", zap.String("name", t.name), zap.Error(err))
 		_ = t.close()
 
+		if t.isExec {
+			t.execOutput.close()
+			return err
+		}
+
 		if t.shouldAbortOnFailure() {
 			t.publishFailure(err)
 			return errors.Errorf("Running task: %s failed: %+v", t.name, err)
 		}
 
 		return nil
+	}
+
+	if t.isExec {
+		t.execOutput.start()
 	}
 
 	t.taskManager.addRunningTask(t)
@@ -491,17 +505,13 @@ func (t *task) wait() error {
 
 	exitCode := t.exitCodeFromError(err)
 
-	t.listenBroker.Publish(&cordiumv1.ExecResponse{
-		Type: &cordiumv1.ExecResponse_Exit_{
-			Exit: &cordiumv1.ExecResponse_Exit{
-				Code: int32(exitCode),
-			},
-		},
-	})
-
 	t.mu.Lock()
 	t.hasExited = true
 	t.mu.Unlock()
+
+	if t.isExec {
+		t.execOutput.sendExit(exitCode)
+	}
 
 	_ = t.close()
 
@@ -713,14 +723,6 @@ func (w *taskOutputWriter) Write(p []byte) (int, error) {
 }
 
 func (t *task) publishStdout(data []byte) {
-	t.listenBroker.Publish(&cordiumv1.ExecResponse{
-		Type: &cordiumv1.ExecResponse_Stdout_{
-			Stdout: &cordiumv1.ExecResponse_Stdout{
-				Data: data,
-			},
-		},
-	})
-
 	if t.eventPublisher != nil {
 		if ldflags.IsDev() {
 			zap.L().Debug("Task stdout", zap.String("data", string(data)), zap.String("task", t.name))
@@ -740,14 +742,6 @@ func (t *task) publishStdout(data []byte) {
 }
 
 func (t *task) publishStderr(data []byte) {
-	t.listenBroker.Publish(&cordiumv1.ExecResponse{
-		Type: &cordiumv1.ExecResponse_Stderr_{
-			Stderr: &cordiumv1.ExecResponse_Stderr{
-				Data: data,
-			},
-		},
-	})
-
 	if t.eventPublisher != nil {
 		if ldflags.IsDev() {
 			zap.L().Debug("Task stderr", zap.String("data", string(data)), zap.String("task", t.name))
