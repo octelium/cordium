@@ -50,19 +50,23 @@ import (
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
+const tunInitTimeout = 10 * time.Second
+
 type tunnelSrv struct {
 	octeliumC octeliumc.ClientInterface
 	cache     *acache.Cache
 	domain    string
 	tunMap    struct {
 		mu     sync.RWMutex
-		tunMap map[string]*tunCtx
+		tunMap map[string]*tunEntry
 	}
 
 	tunnelKey struct {
 		mu  sync.RWMutex
 		key *wgtypes.Key
 	}
+
+	initTunCtxFn func(ctx context.Context, ws *cordiumv1.Workspace) (*tunCtx, error)
 
 	activityCtl *wsutils.ActivityCtl
 	regionRef   *metav1.ObjectReference
@@ -83,14 +87,15 @@ func newTunnelSrv(ctx context.Context,
 		activityCtl: activityCtl,
 		regionRef:   regionRef,
 	}
-	ret.tunMap.tunMap = make(map[string]*tunCtx)
+	ret.tunMap.tunMap = make(map[string]*tunEntry)
+	ret.initTunCtxFn = ret.initTunCtx
 
 	zap.L().Debug("Successfully created tunnelSrv")
 
 	return ret, nil
 }
 
-func (s *tunnelSrv) getTunnelKey() (*wgtypes.Key, error) {
+func (s *tunnelSrv) getTunnelKey(ctx context.Context) (*wgtypes.Key, error) {
 	s.tunnelKey.mu.RLock()
 	if s.tunnelKey.key != nil {
 		ret := s.tunnelKey.key
@@ -102,7 +107,11 @@ func (s *tunnelSrv) getTunnelKey() (*wgtypes.Key, error) {
 	s.tunnelKey.mu.Lock()
 	defer s.tunnelKey.mu.Unlock()
 
-	ret, err := s.fetchTunnelKey()
+	if s.tunnelKey.key != nil {
+		return s.tunnelKey.key, nil
+	}
+
+	ret, err := s.fetchTunnelKey(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -110,9 +119,7 @@ func (s *tunnelSrv) getTunnelKey() (*wgtypes.Key, error) {
 	return ret, nil
 }
 
-func (s *tunnelSrv) fetchTunnelKey() (*wgtypes.Key, error) {
-	ctx, cancelFn := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancelFn()
+func (s *tunnelSrv) fetchTunnelKey(ctx context.Context) (*wgtypes.Key, error) {
 	keySecret, err := s.octeliumC.CordiumC().GetSecret(ctx, &rmetav1.GetOptions{
 		Name: "sys:ws-tunnel-wgkey",
 	})
@@ -125,6 +132,14 @@ func (s *tunnelSrv) fetchTunnelKey() (*wgtypes.Key, error) {
 		return nil, err
 	}
 	return &privKey, nil
+}
+
+type tunEntry struct {
+	doneCh   chan struct{}
+	cancelFn context.CancelFunc
+
+	tunCtx *tunCtx
+	err    error
 }
 
 type tunCtx struct {
@@ -358,7 +373,7 @@ func (s *tunnelSrv) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tunCtx, err := s.getOrInitTunCtx(ws)
+	tunCtx, err := s.getOrInitTunCtx(r.Context(), ws)
 	if err != nil {
 		zap.L().Debug("Could not get tunCtx", zap.Error(err))
 		w.WriteHeader(http.StatusInternalServerError)
@@ -396,72 +411,128 @@ func (s *tunnelSrv) getPort(i *regexResult, ws *cordiumv1.Workspace) (int, error
 	return int(defaultApp.Port), nil
 }
 
-func (s *tunnelSrv) getOrInitTunCtx(ws *cordiumv1.Workspace) (*tunCtx, error) {
-	if ret := s.getTunCtx(ws); ret != nil {
-		// zap.L().Debug("Found tunCtx", zap.String("wsUID", ws.Metadata.Uid))
-		return ret, nil
-	}
+func (s *tunnelSrv) getOrInitTunCtx(ctx context.Context, ws *cordiumv1.Workspace) (*tunCtx, error) {
+	entry := s.getOrInitTunEntry(ws)
 
-	return s.initTunCtx(ws)
+	select {
+	case <-entry.doneCh:
+		return entry.tunCtx, entry.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
-func (s *tunnelSrv) getTunCtx(ws *cordiumv1.Workspace) *tunCtx {
+func (s *tunnelSrv) getOrInitTunEntry(ws *cordiumv1.Workspace) *tunEntry {
 	s.tunMap.mu.RLock()
-	defer s.tunMap.mu.RUnlock()
-
 	ret, ok := s.tunMap.tunMap[ws.Metadata.Uid]
-	if !ok {
-		return nil
+	s.tunMap.mu.RUnlock()
+	if ok {
+		return ret
 	}
-	return ret
-}
 
-func (s *tunnelSrv) initTunCtx(ws *cordiumv1.Workspace) (*tunCtx, error) {
 	s.tunMap.mu.Lock()
 	defer s.tunMap.mu.Unlock()
 
 	if ret, ok := s.tunMap.tunMap[ws.Metadata.Uid]; ok {
-		return ret, nil
+		return ret
 	}
 
-	privKey, err := s.getTunnelKey()
+	ctx, cancel := context.WithTimeout(context.Background(), tunInitTimeout)
+	ret = &tunEntry{
+		doneCh:   make(chan struct{}),
+		cancelFn: cancel,
+	}
+	s.tunMap.tunMap[ws.Metadata.Uid] = ret
+
+	go s.initTunEntry(ctx, ret, ws)
+
+	return ret
+}
+
+func (s *tunnelSrv) initTunEntry(ctx context.Context, entry *tunEntry, ws *cordiumv1.Workspace) {
+	defer entry.cancelFn()
+	defer close(entry.doneCh)
+
+	tunCtx, err := s.initTunCtxFn(ctx, ws)
+
+	s.tunMap.mu.Lock()
+	isRemoved := s.tunMap.tunMap[ws.Metadata.Uid] != entry
+	if err != nil && !isRemoved {
+		delete(s.tunMap.tunMap, ws.Metadata.Uid)
+	}
+	if err == nil && !isRemoved {
+		entry.tunCtx = tunCtx
+	}
+	s.tunMap.mu.Unlock()
+
+	switch {
+	case err != nil:
+		entry.err = err
+	case isRemoved:
+		entry.err = errors.Errorf("The Workspace was stopped while its tunnel was being initialized")
+		tunCtx.close()
+	}
+}
+
+func (s *tunnelSrv) initTunCtx(ctx context.Context, ws *cordiumv1.Workspace) (*tunCtx, error) {
+	privKey, err := s.getTunnelKey(ctx)
 	if err != nil {
 		return nil, err
 	}
-	tunctx, err := newTunCtx(context.Background(), ws, *privKey)
-	if err != nil {
-		return nil, err
-	}
 
-	s.tunMap.tunMap[ws.Metadata.Uid] = tunctx
-
-	return tunctx, nil
+	return newTunCtx(ctx, ws, *privKey)
 }
 
 func (s *tunnelSrv) remove(ws *cordiumv1.Workspace) error {
-	wsUID := ws.Metadata.Uid
 	s.tunMap.mu.Lock()
-	defer s.tunMap.mu.Unlock()
-	wsCtx, ok := s.tunMap.tunMap[wsUID]
+	entry, ok := s.tunMap.tunMap[ws.Metadata.Uid]
+	delete(s.tunMap.tunMap, ws.Metadata.Uid)
+	var tunCtx *tunCtx
+	if ok {
+		tunCtx = entry.tunCtx
+	}
+	s.tunMap.mu.Unlock()
+
 	if !ok {
 		return nil
 	}
 
-	err := wsCtx.close()
+	entry.cancelFn()
+	if tunCtx == nil {
+		return nil
+	}
 
-	delete(s.tunMap.tunMap, wsUID)
-	return err
+	return tunCtx.close()
 }
 
 func newTunCtx(ctx context.Context, workspace *cordiumv1.Workspace, privKey wgtypes.Key) (*tunCtx, error) {
 
 	// zap.L().Debug("Creating new tunCtx", zap.String("wsUID", workspace.Metadata.Uid))
 
-	ret := &tunCtx{
-		wsUID: workspace.Metadata.Uid,
+	wsSupC, err := suputils.GetWorkspaceSupClient(workspace, nil)
+	if err != nil {
+		return nil, err
 	}
 
-	ret.proxyMap.mp = make(map[int]http.Handler)
+	defer wsSupC.Close()
+
+	pubKeyResp, err := wsSupC.C().GetTunnelPublicKey(ctx, &ccordiumv1.GetTunnelPublicKeyRequest{})
+	if err != nil {
+		return nil, err
+	}
+	pubKey, err := wgtypes.ParseKey(pubKeyResp.PublicKey)
+	if err != nil {
+		return nil, err
+	}
+
+	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", suputils.GetWorkspaceSupHost(workspace))
+	if err != nil {
+		return nil, err
+	}
+
+	if len(ips) < 1 {
+		return nil, errors.Errorf("Could not find IP addrs for Workspace")
+	}
 
 	_, addr, err := net.ParseCIDR("10.100.100.2/32")
 	if err != nil {
@@ -473,48 +544,26 @@ func newTunCtx(ctx context.Context, workspace *cordiumv1.Workspace, privKey wgty
 		return nil, err
 	}
 
-	logger := device.NewLogger(device.LogLevelSilent, "")
-
-	wsSupC, err := suputils.GetWorkspaceSupClient(workspace, nil)
-	if err != nil {
-		return nil, err
+	ret := &tunCtx{
+		wsUID:  workspace.Metadata.Uid,
+		tundev: tundev,
+		dev:    device.NewDevice(tundev, conn.NewDefaultBind(), device.NewLogger(device.LogLevelSilent, "")),
 	}
 
-	defer wsSupC.Close()
+	ret.proxyMap.mp = make(map[int]http.Handler)
 
-	device := device.NewDevice(tundev, conn.NewDefaultBind(), logger)
-
-	if err := device.Up(); err != nil {
+	if err := ret.dev.Up(); err != nil {
+		ret.close()
 		return nil, err
-	}
-
-	pubKeyResp, err := wsSupC.C().GetTunnelPublicKey(ctx, &ccordiumv1.GetTunnelPublicKeyRequest{})
-	if err != nil {
-		return nil, err
-	}
-	pubKey, err := wgtypes.ParseKey(pubKeyResp.PublicKey)
-	if err != nil {
-		return nil, err
-	}
-
-	ips, err := net.LookupIP(suputils.GetWorkspaceSupHost(workspace))
-	if err != nil {
-		return nil, err
-	}
-
-	if len(ips) < 1 {
-		return nil, errors.Errorf("Could not find IP addrs for Workspace")
 	}
 
 	tunPort := workspacecommon.GetWorkspaceTunnelPort()
 
-	if err := device.IpcSet(toUAPI(privKey, pubKey, workspace,
+	if err := ret.dev.IpcSet(toUAPI(privKey, pubKey, workspace,
 		net.JoinHostPort(ips[0].String(), fmt.Sprintf("%d", tunPort)))); err != nil {
+		ret.close()
 		return nil, err
 	}
-
-	ret.tundev = tundev
-	ret.dev = device
 
 	zap.L().Debug("Successfully created tunCtx", zap.String("wsUID", workspace.Metadata.Uid))
 

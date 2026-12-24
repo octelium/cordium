@@ -24,6 +24,7 @@ import (
 	"net/http/httputil"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -321,8 +322,8 @@ func TestTunnelServer(t *testing.T) {
 	assert.Equal(t, resp.StatusCode, http.StatusOK)
 
 	t.Run("the tunCtx and its proxies are reused", func(t *testing.T) {
-		tunCtx := tunSrv.getTunCtx(ws)
-		assert.NotNil(t, tunCtx)
+		tunCtx, err := tunSrv.getOrInitTunCtx(ctx, ws)
+		assert.Nil(t, err)
 
 		proxy, err := tunSrv.getProxy(tunCtx, 3000)
 		assert.Nil(t, err)
@@ -335,13 +336,9 @@ func TestTunnelServer(t *testing.T) {
 		assert.Nil(t, err)
 		assert.NotSame(t, proxy, proxyOther)
 
-		tunCtxAgain, err := tunSrv.getOrInitTunCtx(ws)
+		tunCtxAgain, err := tunSrv.getOrInitTunCtx(ctx, ws)
 		assert.Nil(t, err)
 		assert.Same(t, tunCtx, tunCtxAgain)
-
-		tunCtxInit, err := tunSrv.initTunCtx(ws)
-		assert.Nil(t, err)
-		assert.Same(t, tunCtx, tunCtxInit)
 	})
 
 	t.Run("a shared Application is reachable by another User", func(t *testing.T) {
@@ -445,6 +442,147 @@ func TestTunnelServer(t *testing.T) {
 	})
 
 	time.Sleep(2 * time.Second)
+}
+
+func TestTunnelInit(t *testing.T) {
+	ctx := context.Background()
+
+	tunSrv, err := newTunnelSrv(ctx, nil, nil, "example.com", nil, nil)
+	assert.Nil(t, err)
+
+	var isBlocked atomic.Bool
+	blockedCh := make(chan struct{}, 1)
+	tunSrv.initTunCtxFn = func(ctx context.Context, ws *cordiumv1.Workspace) (*tunCtx, error) {
+		if isBlocked.CompareAndSwap(true, false) {
+			blockedCh <- struct{}{}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return &tunCtx{wsUID: ws.Metadata.Uid}, nil
+	}
+
+	newWorkspace := func(t *testing.T) *cordiumv1.Workspace {
+		ret := &cordiumv1.Workspace{
+			Metadata: &metav1.Metadata{
+				Name: utilrand.GetRandomStringCanonical(8),
+				Uid:  uuid.New().String(),
+			},
+			Status: &cordiumv1.Workspace_Status{},
+		}
+		t.Cleanup(func() {
+			assert.Nil(t, tunSrv.remove(ret))
+		})
+		return ret
+	}
+
+	getLen := func() int {
+		tunSrv.tunMap.mu.RLock()
+		defer tunSrv.tunMap.mu.RUnlock()
+		return len(tunSrv.tunMap.tunMap)
+	}
+
+	type result struct {
+		tunCtx *tunCtx
+		err    error
+	}
+
+	startInit := func(ctx context.Context, ws *cordiumv1.Workspace) chan *result {
+		ret := make(chan *result, 1)
+		go func() {
+			tunCtx, err := tunSrv.getOrInitTunCtx(ctx, ws)
+			ret <- &result{tunCtx: tunCtx, err: err}
+		}()
+		return ret
+	}
+
+	t.Run("an unreachable Workspace does not block the others", func(t *testing.T) {
+		wsReady := newWorkspace(t)
+		readyTunCtx, err := tunSrv.getOrInitTunCtx(ctx, wsReady)
+		assert.Nil(t, err)
+
+		startedAt := time.Now()
+		ws := newWorkspace(t)
+		isBlocked.Store(true)
+		firstCh := startInit(ctx, ws)
+		<-blockedCh
+		secondCh := startInit(ctx, ws)
+
+		cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+
+		tunCtx, err := tunSrv.getOrInitTunCtx(cctx, wsReady)
+		assert.Nil(t, err)
+		assert.Same(t, readyTunCtx, tunCtx)
+
+		_, err = tunSrv.getOrInitTunCtx(cctx, newWorkspace(t))
+		assert.Nil(t, err)
+
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		_, err = tunSrv.getOrInitTunCtx(canceledCtx, ws)
+		assert.ErrorIs(t, err, context.Canceled)
+
+		assert.Less(t, time.Since(startedAt), tunInitTimeout)
+		assert.Equal(t, 0, len(firstCh))
+		assert.Equal(t, 0, len(secondCh))
+
+		for _, ch := range []chan *result{firstCh, secondCh} {
+			select {
+			case res := <-ch:
+				assert.NotNil(t, res.err)
+				assert.Nil(t, res.tunCtx)
+			case <-time.After(2 * tunInitTimeout):
+				t.Fatal("The tunnel initialization did not time out")
+			}
+		}
+		assert.Equal(t, 2, getLen())
+
+		_, err = tunSrv.getOrInitTunCtx(ctx, ws)
+		assert.Nil(t, err)
+	})
+
+	t.Run("concurrent requests share the same tunnel", func(t *testing.T) {
+		ws := newWorkspace(t)
+		var chs []chan *result
+		for range 20 {
+			chs = append(chs, startInit(ctx, ws))
+		}
+		first := <-chs[0]
+		assert.Nil(t, first.err)
+		for _, ch := range chs[1:] {
+			assert.Same(t, first.tunCtx, (<-ch).tunCtx)
+		}
+	})
+
+	t.Run("a Workspace that stops during the initialization", func(t *testing.T) {
+		ws := newWorkspace(t)
+		isBlocked.Store(true)
+		ch := startInit(ctx, ws)
+		<-blockedCh
+
+		assert.Nil(t, tunSrv.remove(ws))
+		select {
+		case res := <-ch:
+			assert.NotNil(t, res.err)
+		case <-time.After(tunInitTimeout / 2):
+			t.Fatal("The tunnel initialization was not canceled")
+		}
+		assert.Equal(t, 0, getLen())
+	})
+
+	t.Run("a restarted Workspace gets a new tunnel", func(t *testing.T) {
+		ws := newWorkspace(t)
+		tunCtx, err := tunSrv.getOrInitTunCtx(ctx, ws)
+		assert.Nil(t, err)
+
+		assert.Nil(t, tunSrv.remove(ws))
+		assert.True(t, tunCtx.isClosed)
+		assert.Equal(t, 0, getLen())
+
+		newCtx, err := tunSrv.getOrInitTunCtx(ctx, ws)
+		assert.Nil(t, err)
+		assert.NotSame(t, tunCtx, newCtx)
+	})
 }
 
 func newTestTunnelProxy(t *testing.T, upstream *httptest.Server) *httputil.ReverseProxy {
